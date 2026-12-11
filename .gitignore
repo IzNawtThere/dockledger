@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+.env
+.env.*
+.venv/
+dist/
+build/
+*.egg-info/
+.DS_Store
+data/

@@ -1,0 +1,1069 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DockLedger — Supplier Invoice OCR & Rollback-Safe Landed Cost Sync</title>
+  <style>
+    :root {
+      --bg: #f4f5f7;
+      --surface: #ffffff;
+      --surface-muted: #f9fafb;
+      --border: #dfe3e8;
+      --border-strong: #c4cdd5;
+      --text: #111827;
+      --text-muted: #5c6672;
+      --brand: #0f766e;
+      --brand-hover: #0d5e58;
+      --brand-soft: #e6f4f1;
+      --ok: #15803d;
+      --ok-bg: #ecfdf3;
+      --warn: #b45309;
+      --warn-bg: #fffbeb;
+      --danger: #b91c1c;
+      --danger-bg: #fef2f2;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 14px;
+      line-height: 1.45;
+    }
+
+    .num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+    .right { text-align: right; }
+
+    header {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 16px;
+      letter-spacing: -0.01em;
+    }
+
+    .brand-mark {
+      width: 28px;
+      height: 28px;
+      border-radius: 6px;
+      background: var(--brand);
+      color: #fff;
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      font-size: 13px;
+    }
+
+    .brand-sub {
+      font-weight: 400;
+      color: var(--text-muted);
+      font-size: 12px;
+      margin-left: 6px;
+    }
+
+    .top-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .credit-pill {
+      background: var(--surface-muted);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 5px 12px;
+      font-size: 12px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+    }
+    .badge-ok { background: var(--ok-bg); color: var(--ok); border: 1px solid #bbf7d0; }
+    .badge-warn { background: var(--warn-bg); color: var(--warn); border: 1px solid #fde68a; }
+    .badge-danger { background: var(--danger-bg); color: var(--danger); border: 1px solid #fecaca; }
+    .badge-muted { background: #eef1f4; color: #374151; border: 1px solid #d1d5db; }
+    .badge-brand { background: var(--brand-soft); color: var(--brand); border: 1px solid #99f6e4; }
+
+    button, .btn {
+      font-family: var(--sans);
+      font-size: 13px;
+      font-weight: 600;
+      border-radius: 6px;
+      padding: 7px 13px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      text-decoration: none;
+    }
+    button:hover, .btn:hover { background: #f3f4f6; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+
+    .btn-primary {
+      background: var(--brand);
+      border-color: var(--brand);
+      color: #fff;
+    }
+    .btn-primary:hover { background: var(--brand-hover); }
+
+    .btn-danger {
+      background: #fff;
+      border-color: #fca5a5;
+      color: var(--danger);
+    }
+    .btn-danger:hover { background: var(--danger-bg); }
+
+    .layout {
+      display: grid;
+      grid-template-columns: 310px 1fr;
+      gap: 16px;
+      padding: 16px 20px 40px;
+      max-width: 1580px;
+      margin: 0 auto;
+    }
+
+    @media (max-width: 1080px) {
+      .layout { grid-template-columns: 1fr; }
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+
+    .card + .card { margin-top: 14px; }
+
+    .card-head {
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: var(--surface-muted);
+    }
+
+    .card-title {
+      font-weight: 700;
+      font-size: 13px;
+      color: var(--text);
+    }
+
+    .card-body { padding: 14px; }
+
+    .batch-list { display: flex; flex-direction: column; }
+    .batch-item {
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .batch-item:last-child { border-bottom: none; }
+    .batch-item:hover { background: var(--surface-muted); }
+    .batch-item.active {
+      background: var(--brand-soft);
+      border-left: 3px solid var(--brand);
+      padding-left: 11px;
+    }
+
+    .catalog-row {
+      padding: 9px 14px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+    }
+    .catalog-row:last-child { border-bottom: none; }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    @media (max-width: 820px) {
+      .kpi-grid { grid-template-columns: repeat(2, 1fr); }
+    }
+
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+    }
+    .kpi-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); font-weight: 600; }
+    .kpi-value { font-size: 20px; font-weight: 700; margin-top: 4px; }
+    .kpi-sub { font-size: 11px; color: var(--text-muted); margin-top: 2px; }
+
+    .alert {
+      border-radius: 8px;
+      padding: 10px 14px;
+      margin-bottom: 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 13px;
+    }
+    .alert-ok { background: var(--ok-bg); border: 1px solid #bbf7d0; color: #14532d; }
+    .alert-danger { background: var(--danger-bg); border: 1px solid #fecaca; color: #7f1d1d; }
+    .alert-warn { background: var(--warn-bg); border: 1px solid #fde68a; color: #78350f; }
+
+    .table-wrap { overflow-x: auto; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+    }
+    th {
+      text-align: left;
+      padding: 8px 10px;
+      background: var(--surface-muted);
+      border-bottom: 1px solid var(--border);
+      color: var(--text-muted);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      white-space: nowrap;
+    }
+    td {
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+    tr:last-child td { border-bottom: none; }
+
+    input[type="text"], input[type="number"], select {
+      font-family: var(--sans);
+      font-size: 12.5px;
+      padding: 5px 7px;
+      border: 1px solid var(--border-strong);
+      border-radius: 5px;
+      background: #fff;
+      color: var(--text);
+    }
+    input.compact { width: 72px; font-family: var(--mono); text-align: right; }
+    select.sku-select { max-width: 190px; font-size: 12px; }
+
+    .diff-arrow { color: var(--brand); font-weight: 700; }
+    .delta-pos { color: var(--ok); font-weight: 600; }
+    .delta-neg { color: var(--danger); font-weight: 600; }
+
+    .charge-form {
+      display: grid;
+      grid-template-columns: 2fr 1fr 95px 75px 75px 110px auto;
+      gap: 8px;
+      align-items: center;
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px dashed var(--border);
+    }
+    @media (max-width: 960px) {
+      .charge-form { grid-template-columns: 1fr 1fr; }
+    }
+
+    .dropzone {
+      border: 2px dashed var(--border-strong);
+      border-radius: 8px;
+      padding: 28px 20px;
+      text-align: center;
+      background: var(--surface);
+      margin-bottom: 14px;
+    }
+
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      background: #111827;
+      color: #fff;
+      padding: 10px 16px;
+      border-radius: 8px;
+      font-size: 13px;
+      box-shadow: 0 10px 25px rgba(0, 0, 0, 0.2);
+      z-index: 50;
+      display: none;
+    }
+    .toast.show { display: block; }
+
+    .toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .muted { color: var(--text-muted); font-size: 12px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div style="display:flex;align-items:center;gap:18px;flex-wrap:wrap">
+      <a href="/" class="brand" style="text-decoration:none;color:inherit">
+        <div class="brand-mark">DL</div>
+        <div>
+          DockLedger
+          <span class="brand-sub">Post-Stocky Landed Cost Workbench</span>
+        </div>
+      </a>
+      <nav style="display:flex;gap:14px;font-size:13px;align-items:center">
+        <a href="/" style="color:var(--text-muted);text-decoration:none">Home</a>
+        <a href="/calculator" style="color:var(--text-muted);text-decoration:none">Free Calculator</a>
+        <a href="/vs-stocky" style="color:var(--text-muted);text-decoration:none">vs Stocky</a>
+        <a href="/billing" style="color:var(--text-muted);text-decoration:none">Billing</a>
+      </nav>
+    </div>
+    <div class="top-right">
+      <div class="credit-pill" id="shopStatusPill" style="cursor:pointer" onclick="openBillingModal()">
+        <span id="shopConnLabel">Sandbox Store</span>
+        <span class="badge badge-brand" id="planPillBadge">Free $0</span>
+      </div>
+      <div class="credit-pill" id="creditPill">
+        <span>Claude Credits:</span>
+        <strong class="num" id="creditText">$0.00 / $200.00</strong>
+        <span class="badge badge-muted" id="claudeModeBadge">Checking...</span>
+      </div>
+      <input type="file" id="pdfUploadInput" accept=".pdf,.png,.jpg,.jpeg,.webp,.txt,.csv" style="display:none" />
+      <button onclick="triggerUpload(false)" id="uploadBtn">Upload Supplier PDF</button>
+      <button class="btn-primary" onclick="loadSamplePacket()" id="sampleBtn">Load 3-Doc Sample Packet</button>
+    </div>
+  </header>
+
+  <div id="billingModal" style="display:none;position:fixed;inset:0;background:rgba(15,23,42,0.45);z-index:60;align-items:center;justify-content:center;padding:16px">
+    <div class="card" style="max-width:680px;width:100%;max-height:90vh;overflow:auto">
+      <div class="card-head">
+        <span class="card-title">Store Connection &amp; Shopify Managed Billing</span>
+        <button style="padding:3px 9px;font-size:12px" onclick="closeBillingModal()">Close</button>
+      </div>
+      <div class="card-body" id="billingModalBody"></div>
+    </div>
+  </div>
+
+  <div class="layout">
+    <!-- LEFT SIDEBAR -->
+    <aside>
+      <div class="card">
+        <div class="card-head">
+          <span class="card-title">Receiving Batches</span>
+          <span class="badge badge-muted num" id="batchCount">0</span>
+        </div>
+        <div class="batch-list" id="batchList">
+          <div class="card-body muted">No batches yet. Load the 3-document sample packet or upload a supplier PDF.</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <span class="card-title">Shopify Store Inventory (Sandbox)</span>
+          <button style="padding:3px 8px;font-size:11px" onclick="resetCatalog()">Reset</button>
+        </div>
+        <div id="catalogList"></div>
+      </div>
+    </aside>
+
+    <!-- MAIN WORKSPACE -->
+    <main id="workspace">
+      <div class="dropzone">
+        <h3 style="margin:0 0 6px">Drop a Factory Invoice, Freight Bill, or Customs Duty PDF</h3>
+        <p class="muted" style="margin:0 0 14px">
+          Claude extracts line items &amp; carton packs. DockLedger verifies every penny deterministically, splits multi-currency freight &amp; duty, computes Weighted Average Cost (WAC), and syncs to Shopify with 1-click rollback.
+        </p>
+        <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap">
+          <button class="btn-primary" onclick="loadSamplePacket()">Try 3-Doc Sample Packet (USD Factory + EUR Freight + Duty)</button>
+          <button onclick="triggerUpload(false)">Upload Live PDF (Uses Your $200 Claude Credits)</button>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const state = {
+      health: null,
+      usage: null,
+      billing: null,
+      catalog: [],
+      batches: [],
+      activeBatchId: new URLSearchParams(window.location.search).get("batch") || null,
+      uploadAttachToActive: false,
+    };
+
+    function showToast(msg, isError = false) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.style.background = isError ? "#991b1b" : "#111827";
+      el.classList.add("show");
+      clearTimeout(el._timer);
+      el._timer = setTimeout(() => el.classList.remove("show"), 3600);
+    }
+
+    async function api(path, options = {}) {
+      const res = await fetch(path, {
+        headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+        ...options,
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    }
+
+    function fmtMoney(v, currency = "USD") {
+      const n = Number(v || 0);
+      const sym = currency === "EUR" ? "€" : currency === "GBP" ? "£" : "$";
+      return `${sym}${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    }
+
+    function esc(s) {
+      return String(s ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function statusBadge(status) {
+      if (status === "synced") return `<span class="badge badge-ok">Synced to Shopify</span>`;
+      if (status === "rolled_back") return `<span class="badge badge-warn">Rolled Back</span>`;
+      return `<span class="badge badge-brand">Draft · Dry-Run</span>`;
+    }
+
+    async function refreshAll(selectId = null) {
+      const [health, usage, billing, catRes, batRes] = await Promise.all([
+        api("/api/health"),
+        api("/api/usage"),
+        api("/api/billing/status"),
+        api("/api/catalog"),
+        api("/api/batches"),
+      ]);
+      state.health = health;
+      state.usage = usage;
+      state.billing = billing;
+      state.catalog = catRes.items || [];
+      state.batches = batRes.batches || [];
+      if (selectId) state.activeBatchId = selectId;
+      else if (!state.activeBatchId && state.batches.length > 0) state.activeBatchId = state.batches[0].id;
+      renderHeader();
+      renderSidebar();
+      renderWorkspace();
+    }
+
+    function renderHeader() {
+      const u = state.usage;
+      const h = state.health;
+      const b = state.billing;
+      document.getElementById("creditText").textContent =
+        `$${u.spent_usd.toFixed(4)} / $${u.monthly_credit_usd.toFixed(0)} (~${u.est_batches_remaining_on_credits.toLocaleString()} left)`;
+      const badge = document.getElementById("claudeModeBadge");
+      if (h.claude_api_configured) {
+        badge.className = "badge badge-ok";
+        badge.textContent = "Claude API Live";
+      } else {
+        badge.className = "badge badge-warn";
+        badge.textContent = "Demo Mode";
+      }
+      if (b) {
+        document.getElementById("shopConnLabel").textContent = b.shop_domain || "Sandbox Store";
+        document.getElementById("planPillBadge").textContent = `${b.plan.name} $${b.plan.price_usd}/mo`;
+      }
+    }
+
+    function openBillingModal() {
+      const b = state.billing;
+      if (!b) return;
+      const modal = document.getElementById("billingModal");
+      const limitTxt = b.monthly_batch_limit === null ? "Unlimited" : b.monthly_batch_limit;
+      const plansHtml = (b.plans || []).map((p) => `
+        <div style="display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid var(--border)">
+          <div>
+            <strong>${esc(p.name)}</strong> <span class="num">$${p.price_usd}/30d</span>
+            <div class="muted">${esc(p.summary)} (${p.monthly_batch_limit === null ? "Unlimited" : p.monthly_batch_limit} batches/mo)</div>
+          </div>
+          <div>
+            ${p.id === b.plan.id
+              ? `<span class="badge badge-ok">Active</span>`
+              : `<button class="btn-primary" onclick="subscribePlan('${p.id}')">Switch to ${esc(p.name)}</button>`}
+          </div>
+        </div>
+      `).join("");
+
+      const cancelHtml = b.can_cancel_in_two_clicks
+        ? `
+          <div style="margin-top:12px">
+            <button id="wbCancelStep1" class="btn-danger" onclick="document.getElementById('wbCancelStep2').style.display='flex';this.style.display='none'">Cancel Plan (Step 1 of 2)</button>
+            <div id="wbCancelStep2" style="display:none;margin-top:8px" class="alert alert-warn">
+              <div>Confirm immediate downgrade to <strong>Free ($0/mo)</strong>? Historical batches &amp; CSVs stay intact.</div>
+              <button class="btn-danger" onclick="confirmCancelPlan()">Confirm Cancel (Step 2 of 2)</button>
+            </div>
+          </div>
+        `
+        : `<div class="muted" style="margin-top:10px">On Free $0/mo plan — no active billing charges.</div>`;
+
+      document.getElementById("billingModalBody").innerHTML = `
+        <div style="margin-bottom:14px">
+          <div style="font-weight:700;margin-bottom:6px">Shopify Store OAuth Connection</div>
+          ${b.shop_domain
+            ? `<div style="display:flex;justify-content:space-between;align-items:center"><span>Connected to <strong class="num">${esc(b.shop_domain)}</strong></span><button onclick="logoutShop()">Disconnect</button></div>`
+            : `<form action="/auth/shopify" method="get" style="display:flex;gap:8px;flex-wrap:wrap">
+                 <input type="text" name="shop" placeholder="your-store.myshopify.com" required style="flex:1;min-width:210px" />
+                 <button type="submit" class="btn-primary">Connect Shopify Store</button>
+               </form>`}
+        </div>
+        <div class="alert alert-ok" style="margin-bottom:14px">
+          <div>
+            <strong>Descriptor:</strong> <span class="num">${esc(b.shopify_descriptor)}</span> · Used <strong class="num">${b.monthly_batches_used} / ${limitTxt}</strong> batches this month.
+            <div class="muted">${esc(b.refund_policy)}</div>
+          </div>
+        </div>
+        <div>${plansHtml}</div>
+        ${cancelHtml}
+      `;
+      modal.style.display = "flex";
+    }
+
+    function closeBillingModal() {
+      document.getElementById("billingModal").style.display = "none";
+    }
+
+    async function subscribePlan(planId) {
+      try {
+        const res = await api("/api/billing/subscribe", {
+          method: "POST",
+          body: JSON.stringify({ plan_id: planId }),
+        });
+        if (res.confirmation_url) {
+          window.location.href = res.confirmation_url;
+          return;
+        }
+        await refreshAll(state.activeBatchId);
+        openBillingModal();
+        showToast(`Plan updated to ${res.plan.name} ($${res.plan.price_usd}/mo).`);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    async function confirmCancelPlan() {
+      try {
+        await api("/api/billing/cancel", { method: "POST", body: "{}" });
+        await refreshAll(state.activeBatchId);
+        openBillingModal();
+        showToast("Subscription cancelled. Reverted immediately to Free ($0/mo).");
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    async function logoutShop() {
+      try {
+        await api("/api/auth/logout", { method: "POST", body: "{}" });
+        await refreshAll();
+        closeBillingModal();
+        showToast("Disconnected Shopify store session.");
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    function renderSidebar() {
+      document.getElementById("batchCount").textContent = state.batches.length;
+      const list = document.getElementById("batchList");
+      if (!state.batches.length) {
+        list.innerHTML = `<div class="card-body muted">No batches yet. Load the 3-doc sample packet to test full landed cost + rollback.</div>`;
+      } else {
+        list.innerHTML = state.batches
+          .map((b) => {
+            const active = b.id === state.activeBatchId ? "active" : "";
+            return `
+              <div class="batch-item ${active}" onclick="selectBatch('${b.id}')">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+                  <strong style="font-size:13px">${esc(b.invoice_number)}</strong>
+                  ${statusBadge(b.status)}
+                </div>
+                <div class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(b.supplier_name)}</div>
+                <div style="display:flex;justify-content:space-between;font-size:11.5px;margin-top:2px">
+                  <span class="num">${fmtMoney(b.calculation.grand_total_landed_base, b.base_currency)}</span>
+                  <span class="muted">${b.lines.length} SKUs · ${b.extra_charges.length} extra bills</span>
+                </div>
+              </div>
+            `;
+          })
+          .join("");
+      }
+
+      document.getElementById("catalogList").innerHTML = state.catalog
+        .map(
+          (item) => `
+          <div class="catalog-row">
+            <div style="min-width:0">
+              <div class="num" style="font-weight:700">${esc(item.sku)}</div>
+              <div class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(item.product_title)}</div>
+            </div>
+            <div class="right" style="white-space:nowrap">
+              <div class="num"><strong>${esc(item.on_hand_qty)}</strong> units</div>
+              <div class="num muted">WAC ${fmtMoney(item.current_unit_cost)}</div>
+            </div>
+          </div>
+        `
+        )
+        .join("");
+    }
+
+    function selectBatch(id) {
+      state.activeBatchId = id;
+      renderSidebar();
+      renderWorkspace();
+    }
+
+    function renderWorkspace() {
+      const ws = document.getElementById("workspace");
+      const batch = state.batches.find((b) => b.id === state.activeBatchId);
+      if (!batch) return;
+
+      const calc = batch.calculation;
+      const recon = calc.reconciliation;
+
+      const reconBanner = recon.passed
+        ? `<div class="alert alert-ok">
+             <div>
+               <strong>Math Verified to $0.00</strong> — Extracted line items sum cleanly to stated invoice subtotal (${fmtMoney(recon.stated_subtotal_doc, batch.currency)}) and grand total (${fmtMoney(recon.stated_total_doc, batch.currency)}).
+             </div>
+             <span class="badge badge-ok">Deterministic Check Passed</span>
+           </div>`
+        : `<div class="alert alert-danger">
+             <div>
+               <strong>OCR / Math Variance Detected</strong> — ${esc(recon.warnings.join(" ") || "Line totals do not match stated invoice total. Fix quantities/prices before syncing.")}
+             </div>
+             <span class="badge badge-danger">Sync Guard Active</span>
+           </div>`;
+
+      const skuOptions = (selected) =>
+        `<option value="">-- Unmatched --</option>` +
+        state.catalog
+          .map(
+            (c) =>
+              `<option value="${esc(c.sku)}" ${c.sku === selected ? "selected" : ""}>${esc(c.sku)} (${esc(c.on_hand_qty)} on hand)</option>`
+          )
+          .join("");
+
+      const lineRows = batch.lines
+        .map((ln) => {
+          const lc = calc.line_calculations.find((x) => x.line_id === ln.id);
+          const qtyDelta = batch.retroactive_only ? "0" : `+${lc.receive_units}`;
+          const marginDiff =
+            lc.old_margin_pct !== null && lc.new_margin_pct !== null
+              ? `${lc.old_margin_pct}% → <strong>${lc.new_margin_pct}%</strong>`
+              : "—";
+          return `
+            <tr>
+              <td>
+                <div class="num" style="font-weight:700">${esc(ln.supplier_sku)}</div>
+                <div class="muted" style="max-width:210px">${esc(ln.description)}</div>
+              </td>
+              <td>
+                <select class="sku-select" onchange="updateLine('${batch.id}','${ln.id}',{shopify_sku:this.value})" ${batch.status === "synced" ? "disabled" : ""}>
+                  ${skuOptions(ln.shopify_sku)}
+                </select>
+                <div class="muted" style="font-size:11px;margin-top:2px">Match: ${esc(ln.match_source)}</div>
+              </td>
+              <td class="right">
+                <input class="compact" type="number" step="1" value="${esc(ln.ordered_qty)}"
+                  onchange="updateLine('${batch.id}','${ln.id}',{ordered_qty:this.value})" ${batch.status === "synced" ? "disabled" : ""} />
+              </td>
+              <td class="right">
+                <input class="compact" type="number" step="1" value="${esc(ln.pack_size)}"
+                  onchange="updateLine('${batch.id}','${ln.id}',{pack_size:this.value})" ${batch.status === "synced" ? "disabled" : ""} />
+              </td>
+              <td class="right num"><strong>${esc(lc.receive_units)}</strong></td>
+              <td class="right num">${fmtMoney(lc.unit_merchandise_base, batch.base_currency)}</td>
+              <td class="right num" style="color:var(--warn)">+${fmtMoney(lc.allocated_charges_base, batch.base_currency)}</td>
+              <td class="right num"><strong>${fmtMoney(lc.unit_landed_base, batch.base_currency)}</strong></td>
+              <td class="right num">
+                ${esc(lc.current_on_hand)} <span class="diff-arrow">→</span> <strong>${esc(lc.new_on_hand)}</strong>
+                <div class="delta-pos" style="font-size:11px">${qtyDelta} units</div>
+              </td>
+              <td class="right num">
+                ${fmtMoney(lc.current_unit_cost, batch.base_currency)} <span class="diff-arrow">→</span> <strong>${fmtMoney(lc.new_wac_unit_cost, batch.base_currency)}</strong>
+                <div class="muted" style="font-size:11px">Margin ${marginDiff}</div>
+              </td>
+            </tr>
+          `;
+        })
+        .join("");
+
+      const chargeRows = batch.extra_charges.length
+        ? batch.extra_charges
+            .map(
+              (c) => `
+            <tr>
+              <td>
+                <strong>${esc(c.label)}</strong>
+                ${c.source_document ? `<div class="muted" style="font-size:11px">Source: ${esc(c.source_document)}</div>` : ""}
+              </td>
+              <td><span class="badge badge-muted">${esc(c.category)}</span></td>
+              <td class="right num">${fmtMoney(c.amount_doc, c.currency)} <span class="muted">${esc(c.currency)}</span></td>
+              <td class="right num">${esc(c.fx_rate_to_base)}</td>
+              <td class="right num"><strong>${fmtMoney(c.amount_base, batch.base_currency)}</strong></td>
+              <td>
+                <select onchange="updateCharge('${batch.id}','${c.id}',{allocation_method:this.value})" ${batch.status === "synced" ? "disabled" : ""}>
+                  ${["value", "weight", "quantity", "equal"]
+                    .map((m) => `<option value="${m}" ${c.allocation_method === m ? "selected" : ""}>By ${m[0].toUpperCase() + m.slice(1)}</option>`)
+                    .join("")}
+                </select>
+              </td>
+              <td class="right">
+                <button style="padding:3px 8px;font-size:11px" onclick="deleteCharge('${batch.id}','${c.id}')" ${batch.status === "synced" ? "disabled" : ""}>Remove</button>
+              </td>
+            </tr>
+          `
+            )
+            .join("")
+        : `<tr><td colspan="7" class="muted">No freight, duty, or brokerage bills attached yet. Add one below or upload a separate freight/customs PDF.</td></tr>`;
+
+      const journalHtml = batch.sync_journal.length
+        ? batch.sync_journal
+            .map(
+              (j) => `
+            <div style="padding:8px 0;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;font-size:12px">
+              <div>
+                <span class="badge ${j.action === "sync" ? "badge-ok" : "badge-warn"}">${esc(j.action.toUpperCase())}</span>
+                <span class="muted" style="margin-left:8px">${esc(j.created_at)} · ${esc(j.mode)} · ${j.snapshot.length} SKUs</span>
+                ${j.rolled_back_at ? `<span class="badge badge-muted" style="margin-left:6px">Reversed ${esc(j.rolled_back_at)}</span>` : ""}
+              </div>
+              <span class="num muted">${esc(j.id)}</span>
+            </div>
+          `
+            )
+            .join("")
+        : `<div class="muted">No Shopify writes executed yet. Review the Dry-Run Diff above before committing.</div>`;
+
+      ws.innerHTML = `
+        <div class="card" style="margin-bottom:14px">
+          <div class="card-body toolbar">
+            <div>
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                <h2 style="margin:0;font-size:18px">${esc(batch.supplier_name)}</h2>
+                ${statusBadge(batch.status)}
+              </div>
+              <div class="muted" style="margin-top:3px">
+                Invoice <strong class="num">${esc(batch.invoice_number)}</strong>
+                · Date ${esc(batch.invoice_date)}
+                ${batch.po_number ? `· PO <strong class="num">${esc(batch.po_number)}</strong>` : ""}
+                · Currency ${esc(batch.currency)} → ${esc(batch.base_currency)} (FX ${esc(batch.fx_rate_to_base)})
+              </div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+              <label style="font-size:12px;display:flex;align-items:center;gap:5px;cursor:pointer" title="Use when a customs/freight bill arrives weeks after goods were already received — updates WAC cost only without adding stock again">
+                <input type="checkbox" ${batch.retroactive_only ? "checked" : ""} ${batch.status === "synced" ? "disabled" : ""}
+                  onchange="toggleRetroactive('${batch.id}', this.checked)" />
+                Retroactive Cost-Only
+              </label>
+              <a class="btn" href="/api/batches/${batch.id}/export?format=audit">Audit CSV</a>
+              <a class="btn" href="/api/batches/${batch.id}/export?format=xero">Xero Bill CSV</a>
+              ${
+                batch.status === "synced"
+                  ? `<button class="btn-danger" onclick="rollbackBatch('${batch.id}')">1-Click Transactional Rollback</button>`
+                  : `<button class="btn-primary" onclick="syncBatch('${batch.id}')" ${calc.can_sync ? "" : "disabled"}>Commit Dry-Run to Shopify</button>`
+              }
+            </div>
+          </div>
+        </div>
+
+        ${reconBanner}
+
+        <div class="kpi-grid">
+          <div class="kpi">
+            <div class="kpi-label">Merchandise (${esc(batch.base_currency)})</div>
+            <div class="kpi-value num">${fmtMoney(calc.total_merchandise_base, batch.base_currency)}</div>
+            <div class="kpi-sub">Net of ${fmtMoney(batch.invoice_discount_doc, batch.currency)} discount</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Freight, Duty &amp; Fees</div>
+            <div class="kpi-value num" style="color:var(--warn)">+${fmtMoney(calc.total_extra_charges_base, batch.base_currency)}</div>
+            <div class="kpi-sub">${batch.extra_charges.length} attached bill(s) · Exact penny split</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Grand Total Landed</div>
+            <div class="kpi-value num" style="color:var(--brand)">${fmtMoney(calc.grand_total_landed_base, batch.base_currency)}</div>
+            <div class="kpi-sub">100% allocated across ${batch.lines.length} SKUs</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Units to Receive</div>
+            <div class="kpi-value num">${batch.retroactive_only ? "0 (Cost Only)" : esc(calc.total_receive_units)}</div>
+            <div class="kpi-sub">${calc.unmatched_line_count} unmatched SKU(s)</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">Line-Item Landed Cost &amp; Dry-Run Shopify Diff</span>
+            <span class="muted">Additive qty sync · Weighted Average Cost (WAC) · Auto-saves Supplier SKU Memory</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Supplier SKU &amp; Item</th>
+                  <th>Shopify SKU</th>
+                  <th class="right">Ord Qty</th>
+                  <th class="right">Pack</th>
+                  <th class="right">Units</th>
+                  <th class="right">Unit Merch</th>
+                  <th class="right">Alloc Fees</th>
+                  <th class="right">Unit Landed</th>
+                  <th class="right">Stock Diff</th>
+                  <th class="right">WAC Cost &amp; Margin Diff</th>
+                </tr>
+              </thead>
+              <tbody>${lineRows}</tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">Attached Freight, Customs Duty &amp; Brokerage Bills</span>
+            <button style="padding:4px 10px;font-size:12px" onclick="triggerUpload(true)" ${batch.status === "synced" ? "disabled" : ""}>+ Extract Freight/Duty PDF with Claude</button>
+          </div>
+          <div class="card-body">
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Charge Description</th>
+                    <th>Category</th>
+                    <th class="right">Doc Amount</th>
+                    <th class="right">FX Rate</th>
+                    <th class="right">Base (${esc(batch.base_currency)})</th>
+                    <th>Allocation Rule</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody>${chargeRows}</tbody>
+              </table>
+            </div>
+
+            ${
+              batch.status !== "synced"
+                ? `
+            <div class="charge-form">
+              <input type="text" id="chgLabel" placeholder="e.g. DHL Express Customs Duty #882" />
+              <select id="chgCat">
+                <option value="freight">Freight</option>
+                <option value="duty">Customs Duty</option>
+                <option value="brokerage">Brokerage</option>
+                <option value="insurance">Insurance</option>
+                <option value="handling">Handling</option>
+              </select>
+              <input type="number" id="chgAmt" step="0.01" placeholder="Amount" />
+              <input type="text" id="chgCur" value="USD" placeholder="CCY" />
+              <input type="number" id="chgFx" step="0.0001" value="1" placeholder="FX" />
+              <select id="chgMethod">
+                <option value="value">By Value</option>
+                <option value="weight">By Weight</option>
+                <option value="quantity">By Qty</option>
+                <option value="equal">Equal</option>
+              </select>
+              <button class="btn-primary" onclick="addCharge('${batch.id}')">+ Add Bill</button>
+            </div>`
+                : ""
+            }
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">Transactional Sync &amp; Rollback Audit Journal</span>
+            <span class="muted">Every Shopify mutation is snapshotted before write</span>
+          </div>
+          <div class="card-body">${journalHtml}</div>
+        </div>
+      `;
+    }
+
+    async function loadSamplePacket() {
+      try {
+        const batch = await api("/api/batches/sample", { method: "POST" });
+        await refreshAll(batch.id);
+        showToast("Loaded 3-document multi-currency packet (Factory USD + Ocean Freight EUR + Customs Duty USD).");
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    function triggerUpload(attachToActive) {
+      state.uploadAttachToActive = attachToActive;
+      const inp = document.getElementById("pdfUploadInput");
+      inp.value = "";
+      inp.click();
+    }
+
+    document.getElementById("pdfUploadInput").addEventListener("change", async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      showToast(`Sending ${file.name} to Claude for structured extraction...`);
+      try {
+        const b64 = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result.split(",")[1]);
+          reader.onerror = reject;
+          reader.readAsDataURL(file);
+        });
+        const payload = {
+          filename: file.name,
+          mime_type: file.type || "application/pdf",
+          content_base64: b64,
+        };
+        if (state.uploadAttachToActive && state.activeBatchId) {
+          payload.attach_to_batch_id = state.activeBatchId;
+        }
+        const res = await api("/api/batches/extract", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        await refreshAll(res.batch.id);
+        showToast(`Extracted ${file.name} via ${res.usage.model} ($${res.usage.estimated_cost_usd.toFixed(4)} of Ultra credits).`);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    async function updateLine(batchId, lineId, updates) {
+      try {
+        await api(`/api/batches/${batchId}/lines/${lineId}`, {
+          method: "PATCH",
+          body: JSON.stringify(updates),
+        });
+        await refreshAll(batchId);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    async function toggleRetroactive(batchId, checked) {
+      try {
+        await api(`/api/batches/${batchId}`, {
+          method: "PATCH",
+          body: JSON.stringify({ retroactive_only: checked }),
+        });
+        await refreshAll(batchId);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    async function addCharge(batchId) {
+      const label = document.getElementById("chgLabel").value.trim();
+      const amount = document.getElementById("chgAmt").value;
+      if (!label || !amount) return showToast("Enter charge label and amount.", true);
+      try {
+        await api(`/api/batches/${batchId}/charges`, {
+          method: "POST",
+          body: JSON.stringify({
+            label,
+            category: document.getElementById("chgCat").value,
+            amount_doc: amount,
+            currency: document.getElementById("chgCur").value || "USD",
+            fx_rate_to_base: document.getElementById("chgFx").value || "1",
+            allocation_method: document.getElementById("chgMethod").value,
+          }),
+        });
+        await refreshAll(batchId);
+        showToast("Extra bill added and allocated to the exact penny.");
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    async function updateCharge(batchId, chargeId, updates) {
+      try {
+        await api(`/api/batches/${batchId}/charges/${chargeId}`, {
+          method: "PATCH",
+          body: JSON.stringify(updates),
+        });
+        await refreshAll(batchId);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    async function deleteCharge(batchId, chargeId) {
+      try {
+        await api(`/api/batches/${batchId}/charges/${chargeId}`, { method: "DELETE" });
+        await refreshAll(batchId);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    async function syncBatch(batchId) {
+      try {
+        await api(`/api/batches/${batchId}/sync`, { method: "POST", body: "{}" });
+        await refreshAll(batchId);
+        showToast("Batch synced cleanly (additive stock + WAC updated). Snapshot saved for 1-click rollback.");
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    async function rollbackBatch(batchId) {
+      try {
+        await api(`/api/batches/${batchId}/rollback`, { method: "POST", body: "{}" });
+        await refreshAll(batchId);
+        showToast("Batch rolled back: additive quantities reversed and prior unit costs restored.");
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    async function resetCatalog() {
+      try {
+        await api("/api/catalog/reset", { method: "POST", body: "{}" });
+        await refreshAll(state.activeBatchId);
+        showToast("Sandbox Shopify inventory reset to initial stock & costs.");
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    refreshAll().catch((err) => showToast(err.message, true));
+  </script>
+</body>
+</html>

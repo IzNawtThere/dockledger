@@ -1,0 +1,44 @@
+# Fly.io production deployment config for DockLedger
+# Deploy:
+#   fly apps create dockledger
+#   fly volumes create dockledger_data --region iad --size 1
+#   fly secrets set SHOPIFY_API_KEY=... SHOPIFY_API_SECRET=... ANTHROPIC_API_KEY=... DOCKLEDGER_APP_URL=https://dockledger.com
+#   fly deploy
+
+app = "dockledger"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  DOCKLEDGER_DB = "/data/dockledger.sqlite3"
+  DOCKLEDGER_HOST = "0.0.0.0"
+  DOCKLEDGER_PORT = "8080"
+  DOCKLEDGER_APP_URL = "https://dockledger.fly.dev"
+  SHOPIFY_SCOPES = "read_products,read_inventory,write_inventory,read_locations"
+  PYTHONUNBUFFERED = "1"
+
+[mounts]
+  source = "dockledger_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+  processes = ["app"]
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "30s"
+    method = "GET"
+    timeout = "5s"
+    path = "/api/health"
+
+[[vm]]
+  memory = "256mb"
+  cpu_kind = "shared"
+  cpus = 1
