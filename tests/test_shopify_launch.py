@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import hmac
+import importlib
 import json
 import os
 import tempfile
@@ -9,7 +10,6 @@ import urllib.parse
 from pathlib import Path
 from unittest.mock import patch
 
-from dockledger.billing import ShopifyBillingClient, get_plan
 from dockledger.server import dispatch_request
 from dockledger.shopify_client import ShopifyGraphQLClient
 from dockledger.storage import DockLedgerStore
@@ -27,45 +27,6 @@ def _sign_webhook(raw_body: bytes, secret: str) -> str:
     ).decode("ascii")
 
 
-class FakeBillingClient:
-    created_calls: list[dict] = []
-    cancelled_ids: list[str] = []
-    active_subs_to_return: list[dict] = []
-
-    def __init__(self, shop_domain: str, access_token: str) -> None:
-        self.shop_domain = shop_domain
-        self.access_token = access_token
-
-    def create_subscription(self, plan, return_url: str, test_mode: bool | None = None) -> dict:
-        FakeBillingClient.created_calls.append(
-            {
-                "shop": self.shop_domain,
-                "plan_id": plan.id,
-                "price": plan.price_usd,
-                "return_url": return_url,
-            }
-        )
-        return {
-            "confirmation_url": f"https://{self.shop_domain}/admin/charges/9911/confirm_recurring",
-            "subscription_id": "gid://shopify/AppSubscription/9911",
-            "name": f"DockLedger {plan.name} (${plan.price_usd}/mo · {plan.descriptor})",
-            "status": "pending",
-            "test": True,
-            "current_period_end": "2027-01-10T00:00:00Z",
-        }
-
-    def cancel_subscription(self, subscription_id: str) -> dict:
-        FakeBillingClient.cancelled_ids.append(subscription_id)
-        return {
-            "subscription_id": subscription_id,
-            "name": "DockLedger Starter",
-            "status": "cancelled",
-        }
-
-    def fetch_active_subscriptions(self) -> list[dict]:
-        return list(FakeBillingClient.active_subs_to_return)
-
-
 class TestShopifyLaunchReadiness(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -74,9 +35,6 @@ class TestShopifyLaunchReadiness(unittest.TestCase):
         self.shopify = ShopifyGraphQLClient(shop_domain="", access_token="")
         self.hmac_key = "unit-launch-hmac-value"
         self.client_id = "unit-shopify-client-id"
-        FakeBillingClient.created_calls = []
-        FakeBillingClient.cancelled_ids = []
-        FakeBillingClient.active_subs_to_return = []
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -87,7 +45,7 @@ class TestShopifyLaunchReadiness(unittest.TestCase):
             {
                 "SHOPIFY_API_KEY": self.client_id,
                 "SHOPIFY_API_SECRET": self.hmac_key,
-                "DOCKLEDGER_APP_URL": "https://dockledger.com",
+                "DOCKLEDGER_APP_URL": "https://dockledger.fly.dev",
             },
             clear=False,
         )
@@ -310,7 +268,7 @@ class TestShopifyLaunchReadiness(unittest.TestCase):
             self.assertEqual(st_cr, 200)
             self.assertTrue(json.loads(res_cr.decode("utf-8"))["redacted"])
 
-            # Valid shop/redact deletes shop batches, subscriptions, and wipes token
+            # Valid shop/redact deletes shop batches and wipes token
             sr_body = json.dumps({"shop_id": 111, "shop_domain": shop}).encode("utf-8")
             st_sr, _, res_sr = dispatch_request(
                 "POST",
@@ -331,19 +289,30 @@ class TestShopifyLaunchReadiness(unittest.TestCase):
             self.assertEqual(shop_after["access_token"], "")
             self.assertEqual(len(self.store.list_batches(shop_domain=shop)), 0)
 
-    def test_managed_billing_tiers_quota_and_two_click_cancel(self):
-        shop = "billing-shop.myshopify.com"
+    def test_billing_routes_removed_and_batches_unlimited(self):
+        # Legacy billing/pricing routes all return 404
+        for method, route in [
+            ("GET", "/pricing"),
+            ("GET", "/billing"),
+            ("GET", "/billing/callback"),
+            ("GET", "/api/billing/plans"),
+            ("GET", "/api/billing/status"),
+            ("POST", "/api/billing/subscribe"),
+            ("POST", "/api/billing/cancel"),
+        ]:
+            st, _, _ = dispatch_request(method, route, b"{}" if method == "POST" else b"", self.store, self.shopify)
+            self.assertEqual(st, 404, f"Expected 404 for {method} {route}")
+
+        # Billing module is gone
+        billing_file = Path(__file__).resolve().parent.parent / "dockledger" / "billing.py"
+        self.assertFalse(billing_file.exists())
+        with self.assertRaises(ModuleNotFoundError):
+            importlib.import_module("dockledger.billing")
+
+        # Connected shop has unlimited batch creation (no 3-batch quota / 402 paywall)
+        shop = "unlimited-shop.myshopify.com"
         with self._env():
             cookie = self._complete_oauth(shop)
-
-            # Plans list & descriptor check
-            st_p, _, body_p = dispatch_request("GET", "/api/billing/plans", b"", self.store, self.shopify)
-            self.assertEqual(st_p, 200)
-            plans_data = json.loads(body_p.decode("utf-8"))
-            self.assertEqual([p["price_usd"] for p in plans_data["plans"]], [0, 29, 79, 199])
-            self.assertEqual(plans_data["descriptor"], "DOCKLEDGER.COM")
-
-            # Create 3 batches on Free tier -> 4th hits 402 quota limit
             batch_payload = json.dumps(
                 {
                     "supplier_name": "Apex",
@@ -360,145 +329,11 @@ class TestShopifyLaunchReadiness(unittest.TestCase):
                     ],
                 }
             ).encode("utf-8")
-            for _ in range(3):
+            for idx in range(5):
                 st, _, _ = dispatch_request(
                     "POST", "/api/batches", batch_payload, self.store, self.shopify, headers={"Cookie": cookie}
                 )
-                self.assertEqual(st, 201)
-
-            st_over, _, body_over = dispatch_request(
-                "POST", "/api/batches", batch_payload, self.store, self.shopify, headers={"Cookie": cookie}
-            )
-            self.assertEqual(st_over, 402)
-            self.assertEqual(json.loads(body_over.decode("utf-8"))["code"], "PLAN_LIMIT_REACHED")
-
-            # Sample packet & free calculator remain unlimited even at Free quota limit
-            st_samp, _, _ = dispatch_request(
-                "POST", "/api/batches/sample", b"{}", self.store, self.shopify, headers={"Cookie": cookie}
-            )
-            self.assertEqual(st_samp, 201)
-
-            # Subscribe to Starter ($29) via Shopify Managed Billing
-            st_sub, _, body_sub = dispatch_request(
-                "POST",
-                "/api/billing/subscribe",
-                json.dumps({"plan_id": "starter"}).encode("utf-8"),
-                self.store,
-                self.shopify,
-                headers={"Cookie": cookie},
-                billing_client_factory=FakeBillingClient,
-            )
-            self.assertEqual(st_sub, 200)
-            sub_res = json.loads(body_sub.decode("utf-8"))
-            self.assertIn("confirm_recurring", sub_res["confirmation_url"])
-            self.assertEqual(FakeBillingClient.created_calls[0]["price"], 29)
-
-            # Callback must fail with 402 if Shopify hasn't activated subscription yet
-            st_cb_fail, _, _ = dispatch_request(
-                "GET",
-                f"/billing/callback?shop={shop}&plan=starter",
-                b"",
-                self.store,
-                self.shopify,
-                headers={"Cookie": cookie},
-                billing_client_factory=FakeBillingClient,
-            )
-            self.assertEqual(st_cb_fail, 402)
-
-            # Once Shopify reports ACTIVE subscription, callback activates Starter plan
-            FakeBillingClient.active_subs_to_return = [
-                {
-                    "id": "gid://shopify/AppSubscription/9911",
-                    "name": "DockLedger Starter ($29/mo · DOCKLEDGER.COM)",
-                    "status": "ACTIVE",
-                    "test": True,
-                    "currentPeriodEnd": "2027-01-10T00:00:00Z",
-                }
-            ]
-            st_cb_ok, hdr_cb_ok, _ = dispatch_request(
-                "GET",
-                f"/billing/callback?shop={shop}&plan=starter",
-                b"",
-                self.store,
-                self.shopify,
-                headers={"Cookie": cookie},
-                billing_client_factory=FakeBillingClient,
-            )
-            self.assertEqual(st_cb_ok, 302)
-            self.assertIn("billing=confirmed", hdr_cb_ok["Location"])
-
-            # Verify Starter unlocks quota & /billing renders 2-click cancel button
-            st_4th, _, _ = dispatch_request(
-                "POST", "/api/batches", batch_payload, self.store, self.shopify, headers={"Cookie": cookie}
-            )
-            self.assertEqual(st_4th, 201)
-
-            st_bill_html, _, body_bill_html = dispatch_request(
-                "GET", "/billing", b"", self.store, self.shopify, headers={"Cookie": cookie}
-            )
-            self.assertEqual(st_bill_html, 200)
-            bill_html = body_bill_html.decode("utf-8")
-            self.assertIn("Cancel Subscription (Step 1 of 2)", bill_html)
-            self.assertIn("Confirm Cancel Now", bill_html)
-            self.assertIn("SHOPIFY * DOCKLEDGER (DOCKLEDGER.COM)", bill_html)
-
-            # Execute 2nd click cancel -> cancels Shopify subscription & reverts to Free $0
-            st_can, _, body_can = dispatch_request(
-                "POST",
-                "/api/billing/cancel",
-                b"{}",
-                self.store,
-                self.shopify,
-                headers={"Cookie": cookie},
-                billing_client_factory=FakeBillingClient,
-            )
-            self.assertEqual(st_can, 200)
-            can_data = json.loads(body_can.decode("utf-8"))
-            self.assertEqual(can_data["plan"]["id"], "free")
-            self.assertFalse(can_data["can_cancel_in_two_clicks"])
-            self.assertEqual(FakeBillingClient.cancelled_ids, ["gid://shopify/AppSubscription/9911"])
-
-    def test_billing_graphql_client_payloads(self):
-        captured: list[tuple[str, dict]] = []
-
-        class StubClient(ShopifyBillingClient):
-            def __init__(self):
-                super().__init__("demo.myshopify.com", "unit-oauth-tok")
-                self.gql._graphql = self._fake_gql  # type: ignore[method-assign]
-
-            def _fake_gql(self, query: str, variables=None):
-                captured.append((query, variables or {}))
-                if "appSubscriptionCreate" in query:
-                    return {
-                        "appSubscriptionCreate": {
-                            "userErrors": [],
-                            "confirmationUrl": "https://demo.myshopify.com/confirm",
-                            "appSubscription": {
-                                "id": "gid://shopify/AppSubscription/55",
-                                "name": variables["name"],
-                                "status": "PENDING",
-                                "test": True,
-                                "currentPeriodEnd": "2027-01-01T00:00:00Z",
-                            },
-                        }
-                    }
-                return {
-                    "appSubscriptionCancel": {
-                        "userErrors": [],
-                        "appSubscription": {
-                            "id": variables["id"],
-                            "name": "DockLedger Growth",
-                            "status": "CANCELLED",
-                        },
-                    }
-                }
-
-        client = StubClient()
-        res = client.create_subscription(get_plan("growth"), "https://dockledger.com/billing/callback", test_mode=True)
-        self.assertIn("DOCKLEDGER.COM", res["name"])
-        self.assertEqual(captured[0][1]["lineItems"][0]["plan"]["appRecurringPricingDetails"]["price"]["amount"], 79.0)
-        cancel_res = client.cancel_subscription("gid://shopify/AppSubscription/55")
-        self.assertEqual(cancel_res["status"], "cancelled")
+                self.assertEqual(st, 201, f"Batch #{idx + 1} should succeed without quota limit")
 
     def test_ssr_marketing_geo_kit_calculator_and_fly_config(self):
         # GEO/SEO files
@@ -508,15 +343,25 @@ class TestShopifyLaunchReadiness(unittest.TestCase):
             ("/robots.txt", "ClaudeBot"),
             ("/sitemap.xml", "/vs-stocky"),
             ("/sitemap.xml", "/calculator"),
-            ("/llms.txt", "## Pricing"),
-            ("/llms.txt", "Starter"),
+            ("/llms.txt", "## License"),
+            ("/llms.txt", "MIT"),
         ]:
             st, _, payload = dispatch_request("GET", path, b"", self.store, self.shopify)
             self.assertEqual(st, 200)
             self.assertIn(needle, payload.decode("utf-8"))
 
-        # Marketing home, calculator, vs-stocky, privacy, terms, workbench /app
-        for path in ["/", "/calculator", "/vs-stocky", "/billing", "/privacy", "/terms", "/app"]:
+        _, _, llms_bytes = dispatch_request("GET", "/llms.txt", b"", self.store, self.shopify)
+        llms_text = llms_bytes.decode("utf-8")
+        for forbidden in ["## Pricing", "Starter", "Growth", "Scale", "/billing", "/pricing"]:
+            self.assertNotIn(forbidden, llms_text)
+
+        _, _, sitemap_bytes = dispatch_request("GET", "/sitemap.xml", b"", self.store, self.shopify)
+        sitemap_text = sitemap_bytes.decode("utf-8")
+        self.assertNotIn("/billing", sitemap_text)
+        self.assertNotIn("/pricing", sitemap_text)
+
+        # Overview home, calculator, vs-stocky, privacy, terms, workbench /app
+        for path in ["/", "/calculator", "/vs-stocky", "/privacy", "/terms", "/app"]:
             st, _, payload = dispatch_request("GET", path, b"", self.store, self.shopify)
             self.assertEqual(st, 200, f"Expected 200 for {path}")
             html = payload.decode("utf-8")
@@ -530,6 +375,10 @@ class TestShopifyLaunchReadiness(unittest.TestCase):
         self.assertIn('"@type": "SoftwareApplication"', home_html)
         self.assertIn('"@type": "FAQPage"', home_html)
         self.assertIn('"@type": "Organization"', home_html)
+        self.assertIn('"isAccessibleForFree": true', home_html)
+        self.assertNotIn('"@type": "Offer"', home_html)
+        self.assertNotIn("/billing", home_html)
+        self.assertNotIn("Managed Billing", home_html)
         self.assertIn("Free Landed Cost PDF", home_html)
 
         # /vs-stocky table from geo_kit
@@ -573,11 +422,11 @@ class TestShopifyLaunchReadiness(unittest.TestCase):
         csv_calc = json.loads(body_csv.decode("utf-8"))
         self.assertEqual(csv_calc["calculation"]["grand_total_landed_base"], "600.00")
 
-        # Bundled geo_kit.py matches studio template if present
-        studio_kit = Path(__file__).resolve().parent.parent.parent / "studio" / "templates" / "geo_kit.py"
-        local_kit = Path(__file__).resolve().parent.parent / "dockledger" / "geo_kit.py"
-        if studio_kit.is_file():
-            self.assertEqual(local_kit.read_text(encoding="utf-8"), studio_kit.read_text(encoding="utf-8"))
+        # geo_kit.py is self-contained (no external sibling studio template dependency)
+        seo_src = (Path(__file__).resolve().parent.parent / "dockledger" / "seo.py").read_text(encoding="utf-8")
+        local_kit = (Path(__file__).resolve().parent.parent / "dockledger" / "geo_kit.py").read_text(encoding="utf-8")
+        self.assertNotIn("STUDIO_GEO_KIT_PATH", seo_src)
+        self.assertNotIn("pricing_tiers", local_kit)
 
         # fly.toml verification
         fly_toml = Path(__file__).resolve().parent.parent / "fly.toml"

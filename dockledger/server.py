@@ -1,4 +1,4 @@
-"""Zero-dependency HTTP server, Shopify OAuth, GDPR webhooks, Managed Billing & SSR/GEO router.
+"""Zero-dependency HTTP server, Shopify OAuth, GDPR webhooks & SSR/GEO router.
 
 Separates pure `dispatch_request(...)` routing from `ThreadingHTTPServer` so every route
 is unit-testable in-process without binding sockets and trivially portable to serverless runtimes.
@@ -16,19 +16,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
-from .billing import (
-    REFUND_POLICY_SUMMARY,
-    SHOPIFY_INVOICE_DESCRIPTOR,
-    STATEMENT_DESCRIPTOR,
-    ShopifyBillingClient,
-    get_plan,
-    list_plans,
-)
 from .calculator import get_sample_calculator_payload, parse_csv_invoice_bytes, run_calculator_preview
 from .claude_extractor import DEFAULT_MODEL, extract_document_with_claude
 from .exporters import export_landed_audit_csv, export_xero_bill_csv
 from .marketing import (
-    render_billing_page,
     render_calculator_page,
     render_marketing_home,
     render_privacy_page,
@@ -159,7 +150,6 @@ def dispatch_request(
     shopify: ShopifyGraphQLClient,
     headers: dict[str, str] | None = None,
     oauth_exchanger: Callable[[str, str, str, str], dict[str, Any]] | None = None,
-    billing_client_factory: Callable[[str, str], Any] | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
     norm_headers = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
     parsed = urllib.parse.urlparse(raw_path)
@@ -172,7 +162,6 @@ def dispatch_request(
     base_url = _resolve_base_url(norm_headers)
     claude_configured = bool(os.environ.get("ANTHROPIC_API_KEY", "").strip())
     active_shop = _get_session_shop(norm_headers, store)
-    billing_factory = billing_client_factory or ShopifyBillingClient
 
     try:
         # --------------------------------------------------------------
@@ -216,14 +205,6 @@ def dispatch_request(
                 return _text_resp(
                     HTTPStatus.OK,
                     render_vs_stocky_page(base_url),
-                    "text/html; charset=utf-8",
-                )
-
-            if path == "/billing":
-                billing_status = store.get_shop_billing_status(active_shop)
-                return _text_resp(
-                    HTTPStatus.OK,
-                    render_billing_page(base_url, billing_status),
                     "text/html; charset=utf-8",
                 )
 
@@ -310,42 +291,6 @@ def dispatch_request(
                     extra_headers={"Set-Cookie": cookie_hdr},
                 )
 
-            if path == "/billing/callback":
-                raw_shop = flat_query.get("shop", "") or active_shop
-                plan_id = flat_query.get("plan", "starter")
-                if not raw_shop:
-                    return _redirect_resp("/billing")
-                shop = validate_shop_domain(raw_shop)
-                shop_rec = store.get_shop(shop, include_token=True)
-                if not shop_rec or not shop_rec.get("access_token"):
-                    return _json_resp(
-                        HTTPStatus.UNAUTHORIZED,
-                        {"error": "Shop is not authenticated for billing confirmation."},
-                    )
-                plan = get_plan(plan_id)
-                client = billing_factory(shop, shop_rec["access_token"])
-                active_subs = client.fetch_active_subscriptions()
-                matched_sub = None
-                for s in active_subs:
-                    if str(s.get("status", "")).upper() == "ACTIVE":
-                        matched_sub = s
-                        break
-                if not matched_sub:
-                    return _json_resp(
-                        HTTPStatus.PAYMENT_REQUIRED,
-                        {"error": "Shopify did not confirm an ACTIVE subscription for this store."},
-                    )
-                store.create_or_update_subscription(
-                    shop_domain=shop,
-                    plan_id=plan.id,
-                    status="active",
-                    shopify_subscription_id=str(matched_sub.get("id") or ""),
-                    test_mode=bool(matched_sub.get("test", False)),
-                    current_period_end=str(matched_sub.get("currentPeriodEnd") or ""),
-                    event_type="shopify_billing_confirmed",
-                )
-                return _redirect_resp(f"/app?shop={urllib.parse.quote(shop)}&billing=confirmed")
-
             if path == "/api/auth/session":
                 shop_info = store.get_shop(active_shop) if active_shop else None
                 return _json_resp(
@@ -356,20 +301,6 @@ def dispatch_request(
                         "shop": shop_info,
                     },
                 )
-
-            if path == "/api/billing/plans":
-                return _json_resp(
-                    HTTPStatus.OK,
-                    {
-                        "plans": list_plans(),
-                        "descriptor": STATEMENT_DESCRIPTOR,
-                        "shopify_descriptor": SHOPIFY_INVOICE_DESCRIPTOR,
-                        "refund_policy": REFUND_POLICY_SUMMARY,
-                    },
-                )
-
-            if path == "/api/billing/status":
-                return _json_resp(HTTPStatus.OK, store.get_shop_billing_status(active_shop))
 
             if path == "/api/health":
                 active_shopify = _resolve_shopify_client(active_shop, store, shopify)
@@ -506,62 +437,6 @@ def dispatch_request(
                     extra_headers={"Set-Cookie": _session_cookie_header("", base_url, max_age=0)},
                 )
 
-            if path == "/api/billing/subscribe":
-                plan_id = str(body.get("plan_id") or "free").strip().lower()
-                plan = get_plan(plan_id)
-                if plan.id == "free":
-                    current = store.get_shop_billing_status(active_shop)
-                    if active_shop and current.get("shopify_subscription_id"):
-                        shop_rec = store.get_shop(active_shop, include_token=True)
-                        if shop_rec and shop_rec.get("access_token"):
-                            client = billing_factory(active_shop, shop_rec["access_token"])
-                            client.cancel_subscription(current["shopify_subscription_id"])
-                    return _json_resp(
-                        HTTPStatus.OK,
-                        store.cancel_subscription(active_shop, reason="downgrade_to_free"),
-                    )
-
-                if active_shop:
-                    shop_rec = store.get_shop(active_shop, include_token=True)
-                    if not shop_rec or not shop_rec.get("access_token"):
-                        raise RuntimeError("Connected Shopify shop is missing an active access token.")
-                    client = billing_factory(active_shop, shop_rec["access_token"])
-                    return_url = f"{base_url}/billing/callback?shop={urllib.parse.quote(active_shop)}&plan={plan.id}"
-                    sub_res = client.create_subscription(plan=plan, return_url=return_url)
-                    status = store.create_or_update_subscription(
-                        shop_domain=active_shop,
-                        plan_id=plan.id,
-                        status="pending",
-                        shopify_subscription_id=sub_res["subscription_id"],
-                        confirmation_url=sub_res["confirmation_url"],
-                        test_mode=sub_res["test"],
-                        current_period_end=sub_res["current_period_end"],
-                        event_type="shopify_subscription_created",
-                    )
-                    status["confirmation_url"] = sub_res["confirmation_url"]
-                    return _json_resp(HTTPStatus.OK, status)
-
-                # Sandbox mode preview switching (no live Shopify store connected)
-                status = store.create_or_update_subscription(
-                    shop_domain="",
-                    plan_id=plan.id,
-                    status="active",
-                    test_mode=True,
-                    event_type="sandbox_plan_selected",
-                )
-                status["confirmation_url"] = ""
-                return _json_resp(HTTPStatus.OK, status)
-
-            if path == "/api/billing/cancel":
-                current = store.get_shop_billing_status(active_shop)
-                sub_id = current.get("shopify_subscription_id") or ""
-                if active_shop and sub_id:
-                    shop_rec = store.get_shop(active_shop, include_token=True)
-                    if shop_rec and shop_rec.get("access_token"):
-                        client = billing_factory(active_shop, shop_rec["access_token"])
-                        client.cancel_subscription(sub_id)
-                return _json_resp(HTTPStatus.OK, store.cancel_subscription(active_shop))
-
             if path == "/api/catalog/reset":
                 return _json_resp(HTTPStatus.OK, {"items": store.reset_sandbox_catalog()})
 
@@ -569,20 +444,6 @@ def dispatch_request(
                 return _json_resp(HTTPStatus.CREATED, store.create_sample_packet(shop_domain=active_shop))
 
             if path == "/api/batches":
-                allowed, quota_status = store.check_batch_quota(active_shop)
-                if not allowed:
-                    return _json_resp(
-                        HTTPStatus.PAYMENT_REQUIRED,
-                        {
-                            "error": (
-                                f"Monthly batch limit reached ({quota_status['monthly_batches_used']}/"
-                                f"{quota_status['monthly_batch_limit']}) on {quota_status['plan']['name']} plan."
-                            ),
-                            "code": "PLAN_LIMIT_REACHED",
-                            "upgrade_url": "/billing",
-                            "billing": quota_status,
-                        },
-                    )
                 return _json_resp(
                     HTTPStatus.CREATED,
                     store.create_batch_from_payload(body, shop_domain=active_shop),
@@ -598,22 +459,6 @@ def dispatch_request(
                 attach_to_batch_id = str(body.get("attach_to_batch_id") or "").strip()
                 hint = str(body.get("hint") or "")
                 model = body.get("model") or None
-
-                if not attach_to_batch_id:
-                    allowed, quota_status = store.check_batch_quota(active_shop)
-                    if not allowed:
-                        return _json_resp(
-                            HTTPStatus.PAYMENT_REQUIRED,
-                            {
-                                "error": (
-                                    f"Monthly batch limit reached ({quota_status['monthly_batches_used']}/"
-                                    f"{quota_status['monthly_batch_limit']}) on {quota_status['plan']['name']} plan."
-                                ),
-                                "code": "PLAN_LIMIT_REACHED",
-                                "upgrade_url": "/billing",
-                                "billing": quota_status,
-                            },
-                        )
 
                 extracted, usage = extract_document_with_claude(
                     filename=filename,

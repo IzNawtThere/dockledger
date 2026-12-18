@@ -347,17 +347,16 @@
         <a href="/" style="color:var(--text-muted);text-decoration:none">Home</a>
         <a href="/calculator" style="color:var(--text-muted);text-decoration:none">Free Calculator</a>
         <a href="/vs-stocky" style="color:var(--text-muted);text-decoration:none">vs Stocky</a>
-        <a href="/billing" style="color:var(--text-muted);text-decoration:none">Billing</a>
       </nav>
     </div>
     <div class="top-right">
-      <div class="credit-pill" id="shopStatusPill" style="cursor:pointer" onclick="openBillingModal()">
+      <div class="credit-pill" id="shopStatusPill" style="cursor:pointer" onclick="openStoreModal()">
         <span id="shopConnLabel">Sandbox Store</span>
-        <span class="badge badge-brand" id="planPillBadge">Free $0</span>
+        <span class="badge badge-brand" id="modePillBadge">MIT · Free</span>
       </div>
       <div class="credit-pill" id="creditPill">
-        <span>Claude Credits:</span>
-        <strong class="num" id="creditText">$0.00 / $200.00</strong>
+        <span>Anthropic API:</span>
+        <strong class="num" id="creditText">$0.00 est.</strong>
         <span class="badge badge-muted" id="claudeModeBadge">Checking...</span>
       </div>
       <input type="file" id="pdfUploadInput" accept=".pdf,.png,.jpg,.jpeg,.webp,.txt,.csv" style="display:none" />
@@ -366,13 +365,13 @@
     </div>
   </header>
 
-  <div id="billingModal" style="display:none;position:fixed;inset:0;background:rgba(15,23,42,0.45);z-index:60;align-items:center;justify-content:center;padding:16px">
-    <div class="card" style="max-width:680px;width:100%;max-height:90vh;overflow:auto">
+  <div id="storeModal" style="display:none;position:fixed;inset:0;background:rgba(15,23,42,0.45);z-index:60;align-items:center;justify-content:center;padding:16px">
+    <div class="card" style="max-width:560px;width:100%;max-height:90vh;overflow:auto">
       <div class="card-head">
-        <span class="card-title">Store Connection &amp; Shopify Managed Billing</span>
-        <button style="padding:3px 9px;font-size:12px" onclick="closeBillingModal()">Close</button>
+        <span class="card-title">Shopify Store Connection</span>
+        <button style="padding:3px 9px;font-size:12px" onclick="closeStoreModal()">Close</button>
       </div>
-      <div class="card-body" id="billingModalBody"></div>
+      <div class="card-body" id="storeModalBody"></div>
     </div>
   </div>
 
@@ -407,7 +406,7 @@
         </p>
         <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap">
           <button class="btn-primary" onclick="loadSamplePacket()">Try 3-Doc Sample Packet (USD Factory + EUR Freight + Duty)</button>
-          <button onclick="triggerUpload(false)">Upload Live PDF (Uses Your $200 Claude Credits)</button>
+          <button onclick="triggerUpload(false)">Upload Live PDF (Uses Your Anthropic API Key)</button>
         </div>
       </div>
     </main>
@@ -419,7 +418,7 @@
     const state = {
       health: null,
       usage: null,
-      billing: null,
+      session: null,
       catalog: [],
       batches: [],
       activeBatchId: new URLSearchParams(window.location.search).get("batch") || null,
@@ -466,16 +465,16 @@
     }
 
     async function refreshAll(selectId = null) {
-      const [health, usage, billing, catRes, batRes] = await Promise.all([
+      const [health, usage, session, catRes, batRes] = await Promise.all([
         api("/api/health"),
         api("/api/usage"),
-        api("/api/billing/status"),
+        api("/api/auth/session"),
         api("/api/catalog"),
         api("/api/batches"),
       ]);
       state.health = health;
       state.usage = usage;
-      state.billing = billing;
+      state.session = session;
       state.catalog = catRes.items || [];
       state.batches = batRes.batches || [];
       if (selectId) state.activeBatchId = selectId;
@@ -488,9 +487,9 @@
     function renderHeader() {
       const u = state.usage;
       const h = state.health;
-      const b = state.billing;
+      const s = state.session;
       document.getElementById("creditText").textContent =
-        `$${u.spent_usd.toFixed(4)} / $${u.monthly_credit_usd.toFixed(0)} (~${u.est_batches_remaining_on_credits.toLocaleString()} left)`;
+        `$${u.spent_usd.toFixed(4)} / $${u.monthly_credit_usd.toFixed(0)} (~${u.est_batches_remaining_on_credits.toLocaleString()} est. left)`;
       const badge = document.getElementById("claudeModeBadge");
       if (h.claude_api_configured) {
         badge.className = "badge badge-ok";
@@ -499,103 +498,43 @@
         badge.className = "badge badge-warn";
         badge.textContent = "Demo Mode";
       }
-      if (b) {
-        document.getElementById("shopConnLabel").textContent = b.shop_domain || "Sandbox Store";
-        document.getElementById("planPillBadge").textContent = `${b.plan.name} $${b.plan.price_usd}/mo`;
-      }
+      const shopDomain = s && s.authenticated && s.shop_domain ? s.shop_domain : "";
+      document.getElementById("shopConnLabel").textContent = shopDomain || "Sandbox Store";
+      document.getElementById("modePillBadge").textContent = shopDomain ? "Connected" : "MIT · Unlimited";
     }
 
-    function openBillingModal() {
-      const b = state.billing;
-      if (!b) return;
-      const modal = document.getElementById("billingModal");
-      const limitTxt = b.monthly_batch_limit === null ? "Unlimited" : b.monthly_batch_limit;
-      const plansHtml = (b.plans || []).map((p) => `
-        <div style="display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid var(--border)">
-          <div>
-            <strong>${esc(p.name)}</strong> <span class="num">$${p.price_usd}/30d</span>
-            <div class="muted">${esc(p.summary)} (${p.monthly_batch_limit === null ? "Unlimited" : p.monthly_batch_limit} batches/mo)</div>
-          </div>
-          <div>
-            ${p.id === b.plan.id
-              ? `<span class="badge badge-ok">Active</span>`
-              : `<button class="btn-primary" onclick="subscribePlan('${p.id}')">Switch to ${esc(p.name)}</button>`}
-          </div>
-        </div>
-      `).join("");
-
-      const cancelHtml = b.can_cancel_in_two_clicks
-        ? `
-          <div style="margin-top:12px">
-            <button id="wbCancelStep1" class="btn-danger" onclick="document.getElementById('wbCancelStep2').style.display='flex';this.style.display='none'">Cancel Plan (Step 1 of 2)</button>
-            <div id="wbCancelStep2" style="display:none;margin-top:8px" class="alert alert-warn">
-              <div>Confirm immediate downgrade to <strong>Free ($0/mo)</strong>? Historical batches &amp; CSVs stay intact.</div>
-              <button class="btn-danger" onclick="confirmCancelPlan()">Confirm Cancel (Step 2 of 2)</button>
-            </div>
-          </div>
-        `
-        : `<div class="muted" style="margin-top:10px">On Free $0/mo plan — no active billing charges.</div>`;
-
-      document.getElementById("billingModalBody").innerHTML = `
+    function openStoreModal() {
+      const s = state.session || {};
+      const shopDomain = s.authenticated && s.shop_domain ? s.shop_domain : "";
+      const modal = document.getElementById("storeModal");
+      document.getElementById("storeModalBody").innerHTML = `
         <div style="margin-bottom:14px">
           <div style="font-weight:700;margin-bottom:6px">Shopify Store OAuth Connection</div>
-          ${b.shop_domain
-            ? `<div style="display:flex;justify-content:space-between;align-items:center"><span>Connected to <strong class="num">${esc(b.shop_domain)}</strong></span><button onclick="logoutShop()">Disconnect</button></div>`
+          ${shopDomain
+            ? `<div style="display:flex;justify-content:space-between;align-items:center"><span>Connected to <strong class="num">${esc(shopDomain)}</strong></span><button onclick="logoutShop()">Disconnect</button></div>`
             : `<form action="/auth/shopify" method="get" style="display:flex;gap:8px;flex-wrap:wrap">
                  <input type="text" name="shop" placeholder="your-store.myshopify.com" required style="flex:1;min-width:210px" />
                  <button type="submit" class="btn-primary">Connect Shopify Store</button>
                </form>`}
         </div>
-        <div class="alert alert-ok" style="margin-bottom:14px">
+        <div class="alert alert-ok" style="margin-bottom:0">
           <div>
-            <strong>Descriptor:</strong> <span class="num">${esc(b.shopify_descriptor)}</span> · Used <strong class="num">${b.monthly_batches_used} / ${limitTxt}</strong> batches this month.
-            <div class="muted">${esc(b.refund_policy)}</div>
+            <strong>MIT Open-Source (Self-Hosted):</strong> All features and unlimited receiving batches are unlocked for free ($0). Zero subscriptions or commercial billing.
           </div>
         </div>
-        <div>${plansHtml}</div>
-        ${cancelHtml}
       `;
       modal.style.display = "flex";
     }
 
-    function closeBillingModal() {
-      document.getElementById("billingModal").style.display = "none";
-    }
-
-    async function subscribePlan(planId) {
-      try {
-        const res = await api("/api/billing/subscribe", {
-          method: "POST",
-          body: JSON.stringify({ plan_id: planId }),
-        });
-        if (res.confirmation_url) {
-          window.location.href = res.confirmation_url;
-          return;
-        }
-        await refreshAll(state.activeBatchId);
-        openBillingModal();
-        showToast(`Plan updated to ${res.plan.name} ($${res.plan.price_usd}/mo).`);
-      } catch (err) {
-        showToast(err.message, true);
-      }
-    }
-
-    async function confirmCancelPlan() {
-      try {
-        await api("/api/billing/cancel", { method: "POST", body: "{}" });
-        await refreshAll(state.activeBatchId);
-        openBillingModal();
-        showToast("Subscription cancelled. Reverted immediately to Free ($0/mo).");
-      } catch (err) {
-        showToast(err.message, true);
-      }
+    function closeStoreModal() {
+      document.getElementById("storeModal").style.display = "none";
     }
 
     async function logoutShop() {
       try {
         await api("/api/auth/logout", { method: "POST", body: "{}" });
         await refreshAll();
-        closeBillingModal();
+        closeStoreModal();
         showToast("Disconnected Shopify store session.");
       } catch (err) {
         showToast(err.message, true);
@@ -959,7 +898,7 @@
           body: JSON.stringify(payload),
         });
         await refreshAll(res.batch.id);
-        showToast(`Extracted ${file.name} via ${res.usage.model} ($${res.usage.estimated_cost_usd.toFixed(4)} of Ultra credits).`);
+        showToast(`Extracted ${file.name} via ${res.usage.model} ($${res.usage.estimated_cost_usd.toFixed(4)} est. API cost).`);
       } catch (err) {
         showToast(err.message, true);
       }

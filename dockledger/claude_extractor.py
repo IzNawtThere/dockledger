@@ -3,7 +3,7 @@
 Uses Python stdlib HTTPS directly (zero external SDK dependency hell) with:
 - Native PDF document blocks (`application/pdf`) and vision image blocks (`image/png`, `image/jpeg`, `image/webp`)
 - Prompt caching (`cache_control: {"type": "ephemeral"}`) on the schema system prompt to cut repeated input cost by ~90%
-- Exact token + USD cost estimation to track burn against your $200/month Claude Ultra API credits
+- Exact token + USD cost estimation to track estimated Anthropic API usage
 """
 
 from __future__ import annotations
@@ -156,9 +156,8 @@ def extract_document_with_claude(
 
     if not key:
         raise RuntimeError(
-            "ANTHROPIC_API_KEY is not set. Claim your $200/mo Claude Ultra API credits in "
-            "claude.ai -> Settings -> Billing -> Link Console org, create a key, and export "
-            "ANTHROPIC_API_KEY before uploading live PDFs (or use the built-in Sample Packet)."
+            "ANTHROPIC_API_KEY is not set. Create an API key in the Anthropic Console "
+            "and export ANTHROPIC_API_KEY before uploading live PDFs (or use the built-in Sample Packet)."
         )
 
     content_blocks: list[dict[str, Any]] = []

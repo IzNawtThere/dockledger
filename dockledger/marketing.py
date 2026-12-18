@@ -1,21 +1,18 @@
 """Curated, anti-AI-slop SSR HTML pages for DockLedger (Shopify + Mercury craft).
 
 Pages:
-- `/`            Marketing homepage + embedded Free Landed Cost PDF Calculator
+- `/`            Overview homepage + embedded Free Landed Cost PDF Calculator
 - `/calculator`  Dedicated Free Landed Cost PDF Calculator
 - `/vs-stocky`   Honest comparison table (rendered via geo_kit.py) + math proof
-- `/billing`     Shopify Managed Billing tiers ($0/$29/$79/$199) + 2-click self-serve cancel
-- `/privacy`     Shopify App Store GDPR & Privacy Policy
-- `/terms`       Terms of Service, Clear Descriptor & 14-Day Refund Policy
+- `/privacy`     Self-hosted privacy & Shopify GDPR webhook policy
+- `/terms`       MIT license terms & self-hosted responsibilities
 """
 
 from __future__ import annotations
 
 import html
-import json
 from typing import Any
 
-from .billing import REFUND_POLICY_SUMMARY, SHOPIFY_INVOICE_DESCRIPTOR, STATEMENT_DESCRIPTOR, list_plans
 from .seo import DOCKLEDGER_FAQS, render_head_json_ld, render_vs_stocky_table_html
 
 SHARED_CSS = """
@@ -264,17 +261,8 @@ h3 {
   grid-template-columns: repeat(3, 1fr);
   gap: 16px;
 }
-.grid-4 {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 14px;
-}
 @media (max-width: 960px) {
-  .grid-4 { grid-template-columns: repeat(2, 1fr); }
   .grid-3 { grid-template-columns: 1fr; }
-}
-@media (max-width: 600px) {
-  .grid-4 { grid-template-columns: 1fr; }
 }
 
 .badge {
@@ -341,43 +329,13 @@ input.num-in { width: 82px; font-family: var(--mono); text-align: right; }
 .alert-danger { background: var(--danger-bg); border: 1px solid #fecaca; color: #7f1d1d; }
 .alert-warn { background: var(--warn-bg); border: 1px solid #fde68a; color: #78350f; }
 
-.plan-card {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 18px;
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  gap: 14px;
-}
-.plan-card.highlight {
-  border-color: var(--brand);
-  box-shadow: 0 0 0 1px var(--brand);
-}
-.plan-price {
-  font-family: var(--mono);
-  font-size: 28px;
-  font-weight: 700;
-  margin: 6px 0 4px;
-}
-.plan-list {
+.bullet-list {
   margin: 0;
   padding-left: 18px;
   font-size: 13px;
   color: var(--muted);
 }
-.plan-list li { margin-bottom: 6px; }
-
-.trust-box {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-left: 4px solid var(--brand);
-  border-radius: 8px;
-  padding: 16px 18px;
-  margin-top: 18px;
-  font-size: 13.5px;
-}
+.bullet-list li { margin-bottom: 6px; }
 
 .faq-item {
   background: var(--surface);
@@ -424,7 +382,6 @@ def _layout(
         ("/", "Overview", "home"),
         ("/calculator", "Free PDF Calculator", "calculator"),
         ("/vs-stocky", "vs Stocky", "vs-stocky"),
-        ("/billing", "Pricing & Billing", "billing"),
         ("/app", "Workbench", "app"),
     ]
     links_html = "".join(
@@ -466,17 +423,17 @@ def _layout(
       <div>
         <strong>DockLedger</strong> · Deterministic Supplier Invoice OCR &amp; Landed Cost Sync for Shopify.
         <div class="muted" style="margin-top:4px">
-          Statement descriptor: <span class="num">{_esc(SHOPIFY_INVOICE_DESCRIPTOR)}</span> · {_esc(REFUND_POLICY_SUMMARY)}
+          Free, open-source software released under the MIT License ($0). Self-hosted — zero external Python dependencies.
         </div>
       </div>
       <div style="display:flex;gap:16px;flex-wrap:wrap;align-items:center">
         <a href="/calculator">Calculator</a>
         <a href="/vs-stocky">DockLedger vs Stocky</a>
-        <a href="/billing">Billing</a>
         <a href="/privacy">Privacy</a>
         <a href="/terms">Terms</a>
         <a href="/llms.txt">llms.txt</a>
         <a href="/sitemap.xml">sitemap.xml</a>
+        <a href="https://github.com/IzNawtThere/dockledger">GitHub</a>
       </div>
     </div>
   </footer>
@@ -908,52 +865,6 @@ def _render_calculator_widget(claude_configured: bool) -> str:
 """
 
 
-def _render_pricing_cards(current_plan_id: str | None = None, interactive: bool = False) -> str:
-    plans = list_plans()
-    cards = []
-    for p in plans:
-        pid = p["id"]
-        is_current = current_plan_id == pid
-        highlight = "highlight" if pid == "starter" else ""
-        limit_str = (
-            "Unlimited batches / mo"
-            if p["monthly_batch_limit"] is None
-            else f"{p['monthly_batch_limit']} receiving batches / mo"
-        )
-        feats = "".join(f"<li>{_esc(f)}</li>" for f in p["features"])
-        if interactive:
-            if is_current:
-                cta = '<span class="badge badge-ok">Current Active Plan</span>'
-            elif pid == "free":
-                cta = '<button type="button" onclick="dlSubscribePlan(\'free\')">Switch to Free ($0)</button>'
-            else:
-                cta = f'<button type="button" class="btn-primary" onclick="dlSubscribePlan(\'{pid}\')">Select {_esc(p["name"])} (${p["price_usd"]}/mo)</button>'
-        else:
-            cta = (
-                '<a class="btn" href="/calculator">Start Free (No Card)</a>'
-                if pid == "free"
-                else f'<a class="btn btn-primary" href="/billing">Choose {_esc(p["name"])} (${p["price_usd"]}/mo)</a>'
-            )
-
-        cards.append(
-            f"""
-            <div class="plan-card {highlight}">
-              <div>
-                <div style="display:flex;justify-content:space-between;align-items:center">
-                  <strong style="font-size:16px">{_esc(p['name'])}</strong>
-                  <span class="badge badge-muted num">{_esc(limit_str)}</span>
-                </div>
-                <div class="plan-price">${p['price_usd']}<span class="muted" style="font-size:13px;font-weight:400">/30 days</span></div>
-                <p class="muted" style="margin:0 0 12px">{_esc(p['summary'])}</p>
-                <ul class="plan-list">{feats}</ul>
-              </div>
-              <div>{cta}</div>
-            </div>
-            """
-        )
-    return '<div class="grid-4">' + "".join(cards) + "</div>"
-
-
 def render_marketing_home(
     base_url: str,
     claude_configured: bool,
@@ -975,7 +886,7 @@ def render_marketing_home(
         else """
         <form action="/auth/shopify" method="get" class="install-bar">
           <input class="shop-input" type="text" name="shop" placeholder="your-store.myshopify.com" required pattern="[a-zA-Z0-9][a-zA-Z0-9-]*\\.myshopify\\.com" />
-          <button type="submit" class="btn-primary">Install on Shopify</button>
+          <button type="submit" class="btn-primary">Connect Shopify Store</button>
           <a class="btn" href="#calculator">Run Free Calculator First</a>
         </form>
         """
@@ -983,16 +894,16 @@ def render_marketing_home(
 
     body = f"""
     <section class="hero">
-      <span class="eyebrow">Post-Stocky Landed Cost Ledger · Shopify GraphQL 2026-01</span>
+      <span class="eyebrow">MIT Open-Source · Self-Hosted · Shopify GraphQL 2026-01</span>
       <h1>Split ocean freight, customs duty, and factory invoices across Shopify SKUs to the exact penny.</h1>
       <p class="lead">
-        DockLedger is a Shopify supplier invoice reconciliation and landed cost app built to replace Stocky's receiving gap (after Shopify retired Stocky on August 31, 2026). Starting at $0/month ($29–$199 via Shopify Managed Billing), it checks every invoice line to <strong>$0.01</strong> using deterministic Decimal math, allocates multi-currency bills by Value, Weight, Quantity, or Equal with zero rounding drift, and syncs additive stock + Weighted Average Cost with <strong>1-click rollback</strong>.
+        DockLedger is a free, open-source (MIT) supplier invoice reconciliation and landed cost workbench built to replace Stocky's receiving gap (after Shopify retired Stocky on August 31, 2026). Self-hosted with zero subscriptions or batch limits, it checks every invoice line to <strong>$0.01</strong> using deterministic Decimal math, allocates multi-currency bills by Value, Weight, Quantity, or Equal with zero rounding drift, and syncs additive stock + Weighted Average Cost with <strong>1-click rollback</strong>.
       </p>
       {install_note}
       <div class="metric-strip">
         <div class="metric"><div class="metric-val">$0.01</div><div class="metric-lbl">Deterministic line &amp; total math guard before Shopify sync</div></div>
         <div class="metric"><div class="metric-val">0 cents</div><div class="metric-lbl">Rounding drift via Hamilton largest-remainder penny split</div></div>
-        <div class="metric"><div class="metric-val">2-click</div><div class="metric-lbl">Self-serve cancellation in Shopify Managed Billing</div></div>
+        <div class="metric"><div class="metric-val">MIT · $0</div><div class="metric-lbl">Free, open-source, self-hosted with unlimited batches</div></div>
         <div class="metric"><div class="metric-val">1-click</div><div class="metric-lbl">Transactional rollback preserving post-sync live sales</div></div>
       </div>
     </section>
@@ -1025,7 +936,7 @@ def render_marketing_home(
       <div style="display:flex;justify-content:space-between;align-items:flex-end;gap:12px;flex-wrap:wrap;margin-bottom:14px">
         <div>
           <h2>DockLedger vs Stocky vs Heavyweight ERPs</h2>
-          <p class="section-sub" style="margin:0">Honest feature and pricing breakdown for merchants replacing Stocky without signing a $1,000/month ERP contract.</p>
+          <p class="section-sub" style="margin:0">Honest feature and cost breakdown for merchants replacing Stocky with a self-hosted open-source tool.</p>
         </div>
         <a class="btn" href="/vs-stocky">Read Full /vs-stocky Breakdown</a>
       </div>
@@ -1034,13 +945,12 @@ def render_marketing_home(
       </div>
     </section>
 
-    <section class="section" id="pricing">
-      <h2>Transparent Shopify Managed Billing</h2>
-      <p class="section-sub">Prove the exact penny math on 3 real batches for $0/month before entering a card. Every paid plan bills through Shopify every 30 days.</p>
-      {_render_pricing_cards()}
-      <div class="trust-box">
-        <strong>Zero-Chargeback Billing Commitment:</strong> Charges appear as <span class="num">{_esc(SHOPIFY_INVOICE_DESCRIPTOR)}</span>. Cancel in 2 clicks directly inside <a href="/billing">Billing</a> or your Shopify Admin at any time (reverts immediately to $0 Free with full CSV export history intact). {_esc(REFUND_POLICY_SUMMARY)}
-      </div>
+    <section class="section" id="open-source">
+      <h2>100% Free &amp; Open-Source (MIT License)</h2>
+      <div class="card"><div class="card-body">
+        <p style="margin-top:0">DockLedger is self-hosted software released under the <strong>MIT License ($0)</strong>. Every capability — invoice extraction, deterministic <span class="num">Decimal</span> reconciliation, Hamilton exact-penny allocation, retroactive WAC, Supplier SKU Memory, CSV exports, and 1-click rollback — is unlocked with no batch caps, subscriptions, or commercial billing.</p>
+        <p class="muted" style="margin-bottom:0">Bring your own optional <span class="num">ANTHROPIC_API_KEY</span> for live PDF OCR and optional Shopify store credentials. Source code: <a href="https://github.com/IzNawtThere/dockledger">github.com/IzNawtThere/dockledger</a>.</p>
+      </div></div>
     </section>
 
     <section class="section" id="faq">
@@ -1101,7 +1011,7 @@ def render_vs_stocky_page(base_url: str) -> str:
       <span class="eyebrow">Post-Stocky Migration Guide · Updated Dec 2026</span>
       <h1>DockLedger vs Shopify Stocky vs Cin7: Exact Landed Cost After Stocky's Sunset</h1>
       <p class="lead">
-        Shopify retired Stocky on August 31, 2026, leaving importers and multi-SKU brands without a clean way to turn factory PDFs, ocean freight bills, and customs duty statements into accurate Shopify unit costs. DockLedger fills that exact receiving and landed-cost gap from $0–$199/month without forcing a $500+/month ERP migration.
+        Shopify retired Stocky on August 31, 2026, leaving importers and multi-SKU brands without a clean way to turn factory PDFs, ocean freight bills, and customs duty statements into accurate Shopify unit costs. DockLedger fills that exact receiving and landed-cost gap as a free, self-hosted MIT open-source tool without forcing a heavyweight ERP migration.
       </p>
       <div style="display:flex;gap:10px;flex-wrap:wrap">
         <a class="btn btn-primary" href="/calculator">Test Free Landed Cost Calculator</a>
@@ -1164,7 +1074,7 @@ def render_vs_stocky_page(base_url: str) -> str:
     <section class="section">
       <h2>Honest Scope: When You Should NOT Choose DockLedger</h2>
       <div class="card"><div class="card-body">
-        <ul class="plan-list" style="font-size:14px">
+        <ul class="bullet-list" style="font-size:14px">
           <li><strong>Multi-stage manufacturing BOMs:</strong> If you assemble raw materials into sub-assemblies inside factories, you need an MRP such as Katana or MRPeasy.</li>
           <li><strong>Warehouse barcode pick/pack &amp; 3PL EDI:</strong> DockLedger handles invoice receiving, landed-cost math, Xero export, and Shopify unit-cost sync — not bin-level pick/pack routing.</li>
           <li><strong>POS register hardware management:</strong> DockLedger runs in your Shopify Admin &amp; web browser purely for inventory receiving and margin truth.</li>
@@ -1179,7 +1089,7 @@ def render_vs_stocky_page(base_url: str) -> str:
     """
     return _layout(
         title="DockLedger vs Shopify Stocky vs Cin7 (2026 Comparison)",
-        description="Honest post-Stocky comparison: DockLedger ($0–$199/mo) vs Shopify Stocky (retired Aug 31, 2026) vs heavyweight ERPs for landed cost & supplier invoice OCR.",
+        description="Honest post-Stocky comparison: DockLedger (free, MIT open-source) vs Shopify Stocky (retired Aug 31, 2026) vs heavyweight ERPs for landed cost & supplier invoice OCR.",
         base_url=base_url,
         active_nav="vs-stocky",
         body_html=body,
@@ -1187,140 +1097,33 @@ def render_vs_stocky_page(base_url: str) -> str:
     )
 
 
-def render_billing_page(base_url: str, billing_status: dict[str, Any]) -> str:
-    shop = billing_status.get("shop_domain") or ""
-    plan = billing_status["plan"]
-    used = billing_status["monthly_batches_used"]
-    limit = billing_status["monthly_batch_limit"]
-    limit_txt = "Unlimited" if limit is None else str(limit)
-    can_cancel = bool(billing_status.get("can_cancel_in_two_clicks"))
-    shop_label = _esc(shop) if shop else "Sandbox Preview (Connect a Shopify store to sync live charges)"
-
-    cancel_section = (
-        f"""
-        <div id="cancelStep1" style="margin-top:14px">
-          <button type="button" class="btn-danger" id="cancelOpenBtn" onclick="document.getElementById('cancelStep2').style.display='block';this.style.display='none';">
-            Cancel Subscription (Step 1 of 2)
-          </button>
-        </div>
-        <div id="cancelStep2" style="display:none;margin-top:14px" class="alert alert-warn">
-          <div>
-            <strong>Confirm Cancellation (Step 2 of 2):</strong> Your store will immediately revert from <strong>{_esc(plan['name'])} (${plan['price_usd']}/mo)</strong> to <strong>Free ($0/mo)</strong>. All existing batches, SKU memory, and CSV exports stay accessible and no future 30-day charges will run.
-          </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <button type="button" class="btn-danger" id="cancelConfirmBtn" onclick="dlConfirmCancel()">Confirm Cancel Now</button>
-            <button type="button" onclick="document.getElementById('cancelStep2').style.display='none';document.getElementById('cancelOpenBtn').style.display='inline-flex';">Keep Current Plan</button>
-          </div>
-        </div>
-        """
-        if can_cancel
-        else '<div class="muted" style="margin-top:12px">You are currently on the <strong>$0 Free</strong> plan — zero recurring charges are active.</div>'
-    )
-
-    body = f"""
-    <section class="hero">
-      <span class="eyebrow">Shopify Managed Billing · Zero-Chargeback Standard</span>
-      <h1>Plans, Billing Descriptor &amp; 2-Click Self-Serve Cancel</h1>
-      <p class="lead">
-        Store: <strong class="num">{shop_label}</strong> · Active Plan: <strong>{_esc(plan['name'])} (${plan['price_usd']}/30 days)</strong> · Usage this month: <strong class="num">{used} / {limit_txt}</strong> batches.
-      </p>
-    </section>
-
-    <div id="billingMsg" style="display:none" class="alert alert-ok"></div>
-
-    <div class="card" style="margin-bottom:24px">
-      <div class="card-head">
-        <span class="card-title">Active Subscription &amp; Statement Clarity</span>
-        <span class="badge badge-ok num">{_esc(STATEMENT_DESCRIPTOR)}</span>
-      </div>
-      <div class="card-body">
-        <div><strong>Bank / Shopify Invoice Descriptor:</strong> <span class="num">{_esc(SHOPIFY_INVOICE_DESCRIPTOR)}</span></div>
-        <div style="margin-top:6px"><strong>Refund &amp; Renewal Policy:</strong> {_esc(REFUND_POLICY_SUMMARY)}</div>
-        {cancel_section}
-      </div>
-    </div>
-
-    <h2 style="margin-bottom:14px">Available Plans (Billed via Shopify Every 30 Days)</h2>
-    {_render_pricing_cards(current_plan_id=plan['id'], interactive=True)}
-
-    <script>
-      const BILLING_SHOP = {json.dumps(shop)};
-      function showBillingMsg(msg, isErr = false) {{
-        const el = document.getElementById("billingMsg");
-        el.style.display = "flex";
-        el.className = "alert " + (isErr ? "alert-danger" : "alert-ok");
-        el.textContent = msg;
-      }}
-      async function dlSubscribePlan(planId) {{
-        try {{
-          const res = await fetch("/api/billing/subscribe", {{
-            method: "POST",
-            headers: {{ "Content-Type": "application/json" }},
-            body: JSON.stringify({{ plan_id: planId, shop: BILLING_SHOP }})
-          }});
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.error || "Could not update subscription");
-          if (data.confirmation_url) {{
-            window.location.href = data.confirmation_url;
-            return;
-          }}
-          window.location.reload();
-        }} catch (err) {{
-          showBillingMsg(err.message, true);
-        }}
-      }}
-      async function dlConfirmCancel() {{
-        try {{
-          const res = await fetch("/api/billing/cancel", {{
-            method: "POST",
-            headers: {{ "Content-Type": "application/json" }},
-            body: JSON.stringify({{ shop: BILLING_SHOP }})
-          }});
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.error || "Cancel failed");
-          window.location.reload();
-        }} catch (err) {{
-          showBillingMsg(err.message, true);
-        }}
-      }}
-    </script>
-    """
-    return _layout(
-        title="Billing & Plans — DockLedger",
-        description="DockLedger Shopify Managed Billing plans ($0 Free, $29 Starter, $79 Growth, $199 Scale) with transparent DOCKLEDGER.COM descriptor and 2-click self-serve cancel.",
-        base_url=base_url,
-        active_nav="billing",
-        body_html=body,
-    )
-
-
 def render_privacy_page(base_url: str) -> str:
     body = """
     <section class="hero">
-      <span class="eyebrow">GDPR &amp; Shopify App Store Compliance</span>
+      <span class="eyebrow">Self-Hosted Privacy &amp; Shopify GDPR Compliance</span>
       <h1>Privacy Policy</h1>
-      <p class="lead">Effective December 11, 2026. Written in plain English.</p>
+      <p class="lead">Plain-English summary of what a self-hosted DockLedger instance stores.</p>
     </section>
     <div class="card"><div class="card-body">
-      <h3>1. Data We Process</h3>
+      <h3>1. Data Processed</h3>
       <p>DockLedger processes B2B supplier invoices, freight/customs PDFs, SKU mapping rules, and Shopify inventory item quantities/unit costs (<span class="num">read_products</span>, <span class="num">read_inventory</span>, <span class="num">write_inventory</span>, <span class="num">read_locations</span>).</p>
       <h3>2. Zero End-Customer PII Stored</h3>
       <p>DockLedger does not collect, read, or store Shopify end-customer names, emails, shipping addresses, phone numbers, or consumer order PII.</p>
       <h3>3. Mandatory Shopify GDPR Webhooks</h3>
-      <ul class="plan-list" style="font-size:14px">
+      <ul class="bullet-list" style="font-size:14px">
         <li><strong>customers/data_request:</strong> Logs audit receipt and confirms zero consumer PII is stored.</li>
         <li><strong>customers/redact:</strong> Logs audit receipt and verifies zero matching consumer PII rows exist.</li>
-        <li><strong>shop/redact:</strong> Automatically triggered 48 hours after uninstall — permanently deletes the shop's batches, SKU memory, usage logs, subscriptions, and wipes access tokens.</li>
+        <li><strong>shop/redact:</strong> Permanently deletes the shop's batches, SKU memory, usage logs, and wipes access tokens.</li>
       </ul>
-      <h3>4. Subprocessors &amp; Encryption</h3>
-      <p>Traffic runs over HTTPS. When PDF OCR is invoked, uploaded supplier/freight PDFs are transmitted strictly to Anthropic's commercial API for structured JSON extraction. Operational data resides in isolated encrypted volume storage.</p>
+      <h3>4. Storage &amp; Optional Subprocessors</h3>
+      <p>Operational data resides in the instance's local SQLite database. When live PDF OCR is invoked, uploaded supplier/freight PDFs are transmitted to Anthropic's API using your configured <span class="num">ANTHROPIC_API_KEY</span> for structured JSON extraction.</p>
       <h3>5. Contact</h3>
-      <p style="margin-bottom:0">Privacy or deletion requests: <span class="num">support@dockledger.com</span>.</p>
+      <p style="margin-bottom:0">For self-hosted deployments, contact the operator of your DockLedger instance. For source-code issues, visit <a href="https://github.com/IzNawtThere/dockledger">github.com/IzNawtThere/dockledger</a>.</p>
     </div></div>
     """
     return _layout(
         title="Privacy Policy — DockLedger",
-        description="DockLedger privacy policy and Shopify mandatory GDPR webhook compliance.",
+        description="DockLedger self-hosted privacy policy and Shopify mandatory GDPR webhook compliance.",
         base_url=base_url,
         active_nav="privacy",
         body_html=body,
@@ -1328,24 +1131,24 @@ def render_privacy_page(base_url: str) -> str:
 
 
 def render_terms_page(base_url: str) -> str:
-    body = f"""
+    body = """
     <section class="hero">
-      <span class="eyebrow">Billing Terms &amp; Refund Guarantee</span>
-      <h1>Terms of Service</h1>
-      <p class="lead">Clear billing descriptors, deterministic verification responsibility, and 2-click cancellation.</p>
+      <span class="eyebrow">MIT License · Free &amp; Open-Source</span>
+      <h1>Terms of Use</h1>
+      <p class="lead">Free, open-source, self-hosted software with no subscriptions, no billing, and deterministic verification controls.</p>
     </section>
     <div class="card"><div class="card-body">
-      <h3>1. Billing &amp; Statement Descriptor</h3>
-      <p>All paid plans ($29 Starter, $79 Growth, $199 Scale) are billed through Shopify Managed Billing every 30 days. Charges appear on Shopify invoices as <span class="num">{_esc(SHOPIFY_INVOICE_DESCRIPTOR)}</span>.</p>
-      <h3>2. 2-Click Self-Serve Cancellation &amp; Refunds</h3>
-      <p>{_esc(REFUND_POLICY_SUMMARY)} You may cancel inside DockLedger (<a href="/billing">/billing</a>) or your Shopify Admin Apps settings at any time with zero penalty.</p>
+      <h3>1. Free &amp; Open-Source License (MIT)</h3>
+      <p>DockLedger is released free of charge under the MIT License ($0). There are no subscriptions or commercial billing inside this software. See <span class="num">LICENSE</span> in the repository for the full license text.</p>
+      <h3>2. Bring Your Own Hosting &amp; Credentials</h3>
+      <p>Self-hosted operators supply their own hosting, optional Anthropic API key (for live PDF OCR), and optional Shopify app/store credentials. Any third-party hosting or API usage is managed directly with those providers.</p>
       <h3>3. Accounting &amp; Rollback Controls</h3>
-      <p style="margin-bottom:0">DockLedger enforces deterministic <span class="num">Decimal</span> line-item and invoice-total verification before enabling Shopify sync and snapshots prior inventory cost + additive deltas for 1-click rollback. Merchants remain responsible for reviewing dry-run calculations prior to committing live Shopify updates.</p>
+      <p style="margin-bottom:0">DockLedger enforces deterministic <span class="num">Decimal</span> line-item and invoice-total verification before enabling Shopify sync and snapshots prior inventory cost + additive deltas for 1-click rollback. Operators remain responsible for reviewing dry-run calculations prior to committing live Shopify updates. Per the MIT License, the software is provided &ldquo;as is&rdquo;, without warranty of any kind.</p>
     </div></div>
     """
     return _layout(
-        title="Terms of Service — DockLedger",
-        description="DockLedger terms of service, Shopify Managed Billing descriptor, and 14-day refund guarantee.",
+        title="Terms of Use — DockLedger",
+        description="DockLedger MIT open-source terms, self-hosted responsibilities, and accounting rollback controls.",
         base_url=base_url,
         active_nav="terms",
         body_html=body,

@@ -2,7 +2,7 @@
 # Deploy:
 #   fly apps create dockledger
 #   fly volumes create dockledger_data --region iad --size 1
-#   fly secrets set SHOPIFY_API_KEY=... SHOPIFY_API_SECRET=... ANTHROPIC_API_KEY=... DOCKLEDGER_APP_URL=https://dockledger.com
+#   fly secrets set SHOPIFY_API_KEY=... SHOPIFY_API_SECRET=... ANTHROPIC_API_KEY=... DOCKLEDGER_APP_URL=https://dockledger.fly.dev
 #   fly deploy
 
 app = "dockledger"

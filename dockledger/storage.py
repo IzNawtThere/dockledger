@@ -1,4 +1,4 @@
-"""SQLite WAL storage for DockLedger: batches, SKU memory, sync/rollback journal, and Claude credit burn."""
+"""SQLite WAL storage for DockLedger: batches, SKU memory, sync/rollback journal, and API usage tracking."""
 
 from __future__ import annotations
 
@@ -14,20 +14,12 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from .billing import (
-    REFUND_POLICY_SUMMARY,
-    SHOPIFY_INVOICE_DESCRIPTOR,
-    STATEMENT_DESCRIPTOR,
-    get_plan,
-    list_plans,
-)
 from .math_engine import calculate_batch, q2
 from .models import ExtraCharge, InvoiceLine, ShopifyInventoryState, dec
 from .sample_data import INITIAL_SANDBOX_CATALOG, SAMPLE_FREIGHT_BILL, SAMPLE_DUTY_BILL, SAMPLE_SUPPLIER_INVOICE
 
 DEFAULT_DB_PATH = Path.home() / ".dockledger" / "dockledger.sqlite3"
-CLAUDE_ULTRA_MONTHLY_CREDIT_USD = 200.0
-SANDBOX_SHOP_KEY = "__sandbox__"
+DEFAULT_MONTHLY_API_BUDGET_USD = 200.0
 
 
 def utc_now() -> str:
@@ -189,32 +181,6 @@ class DockLedgerStore:
                     created_at TEXT NOT NULL,
                     expires_at TEXT NOT NULL,
                     used INTEGER NOT NULL DEFAULT 0
-                );
-
-                CREATE TABLE IF NOT EXISTS shop_subscriptions (
-                    id TEXT PRIMARY KEY,
-                    shop_domain TEXT NOT NULL,
-                    plan_id TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    shopify_subscription_id TEXT NOT NULL DEFAULT '',
-                    confirmation_url TEXT NOT NULL DEFAULT '',
-                    price_usd TEXT NOT NULL,
-                    currency TEXT NOT NULL DEFAULT 'USD',
-                    billing_descriptor TEXT NOT NULL DEFAULT 'DOCKLEDGER.COM',
-                    test_mode INTEGER NOT NULL DEFAULT 0,
-                    current_period_end TEXT NOT NULL DEFAULT '',
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    cancelled_at TEXT
-                );
-
-                CREATE TABLE IF NOT EXISTS billing_events (
-                    id TEXT PRIMARY KEY,
-                    shop_domain TEXT NOT NULL,
-                    event_type TEXT NOT NULL,
-                    plan_id TEXT NOT NULL,
-                    detail_json TEXT NOT NULL,
-                    created_at TEXT NOT NULL
                 );
 
                 CREATE TABLE IF NOT EXISTS gdpr_webhook_events (
@@ -1046,16 +1012,16 @@ class DockLedgerStore:
             ).fetchall()
 
         spent = round(float(row["total_cost_usd"]), 4)
-        remaining = round(max(0.0, CLAUDE_ULTRA_MONTHLY_CREDIT_USD - spent), 4)
+        remaining = round(max(0.0, DEFAULT_MONTHLY_API_BUDGET_USD - spent), 4)
         avg_per_call = round(spent / row["call_count"], 4) if row["call_count"] else 0.025
         est_batches_remaining = int(remaining / avg_per_call) if avg_per_call > 0 else 8000
 
         return {
             "month": month_prefix,
-            "monthly_credit_usd": CLAUDE_ULTRA_MONTHLY_CREDIT_USD,
+            "monthly_credit_usd": DEFAULT_MONTHLY_API_BUDGET_USD,
             "spent_usd": spent,
             "remaining_usd": remaining,
-            "pct_used": round((spent / CLAUDE_ULTRA_MONTHLY_CREDIT_USD) * 100, 3),
+            "pct_used": round((spent / DEFAULT_MONTHLY_API_BUDGET_USD) * 100, 3),
             "call_count": int(row["call_count"]),
             "total_input_tokens": int(row["total_input"]),
             "total_output_tokens": int(row["total_output"]),
@@ -1167,27 +1133,6 @@ class DockLedgerStore:
                 """,
                 (clean_shop, access_token, scope, final_location, installed_at, now),
             )
-
-            active_sub = conn.execute(
-                """
-                SELECT id FROM shop_subscriptions
-                WHERE shop_domain = ? AND status IN ('active', 'pending')
-                ORDER BY updated_at DESC LIMIT 1
-                """,
-                (clean_shop,),
-            ).fetchone()
-            if not active_sub:
-                free_plan = get_plan("free")
-                conn.execute(
-                    """
-                    INSERT INTO shop_subscriptions (
-                        id, shop_domain, plan_id, status, shopify_subscription_id,
-                        confirmation_url, price_usd, currency, billing_descriptor,
-                        test_mode, current_period_end, created_at, updated_at
-                    ) VALUES (?, ?, 'free', 'active', '', '', ?, 'USD', ?, 0, '', ?, ?)
-                    """,
-                    (_new_id("sub"), clean_shop, str(free_plan.price_usd), STATEMENT_DESCRIPTOR, now, now),
-                )
         shop = self.get_shop(clean_shop)
         assert shop is not None
         return shop
@@ -1228,21 +1173,6 @@ class DockLedgerStore:
                 WHERE shop_domain = ?
                 """,
                 (now, now, clean_shop),
-            )
-            conn.execute(
-                """
-                UPDATE shop_subscriptions
-                SET status = 'cancelled', cancelled_at = ?, updated_at = ?
-                WHERE shop_domain = ? AND status IN ('active', 'pending')
-                """,
-                (now, now, clean_shop),
-            )
-            conn.execute(
-                """
-                INSERT INTO billing_events (id, shop_domain, event_type, plan_id, detail_json, created_at)
-                VALUES (?, ?, 'app_uninstalled', 'free', ?, ?)
-                """,
-                (_new_id("bev"), clean_shop, json.dumps({"reason": "app/uninstalled webhook"}), now),
             )
         return {"ok": True, "shop_domain": clean_shop, "status": "uninstalled", "uninstalled_at": now}
 
@@ -1321,12 +1251,6 @@ class DockLedgerStore:
                 counts["oauth_states_deleted"] = conn.execute(
                     "DELETE FROM oauth_states WHERE shop_domain = ?", (clean_shop,)
                 ).rowcount
-                counts["subscriptions_deleted"] = conn.execute(
-                    "DELETE FROM shop_subscriptions WHERE shop_domain = ?", (clean_shop,)
-                ).rowcount
-                counts["billing_events_deleted"] = conn.execute(
-                    "DELETE FROM billing_events WHERE shop_domain = ?", (clean_shop,)
-                ).rowcount
                 conn.execute(
                     """
                     UPDATE shops
@@ -1364,226 +1288,3 @@ class DockLedgerStore:
                     "SELECT * FROM gdpr_webhook_events ORDER BY received_at DESC LIMIT 50"
                 ).fetchall()
         return [dict(r) for r in rows]
-
-    # ------------------------------------------------------------------
-    # Shopify Managed Billing, Quotas & 2-Click Self-Serve Cancel
-    # ------------------------------------------------------------------
-
-    def _billing_shop_key(self, shop_domain: str = "") -> str:
-        return shop_domain.lower().strip() or SANDBOX_SHOP_KEY
-
-    def count_monthly_billable_batches(self, shop_domain: str = "") -> int:
-        month_prefix = datetime.now(timezone.utc).strftime("%Y-%m")
-        clean_shop = shop_domain.lower().strip()
-        with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT COUNT(*) AS cnt FROM batches
-                WHERE shop_domain = ? AND is_sample = 0 AND created_at LIKE ?
-                """,
-                (clean_shop, f"{month_prefix}%"),
-            ).fetchone()
-        return int(row["cnt"]) if row else 0
-
-    def get_shop_billing_status(self, shop_domain: str = "") -> dict[str, Any]:
-        shop_key = self._billing_shop_key(shop_domain)
-        with self._connect() as conn:
-            sub = conn.execute(
-                """
-                SELECT * FROM shop_subscriptions
-                WHERE shop_domain = ? AND status = 'active'
-                ORDER BY updated_at DESC LIMIT 1
-                """,
-                (shop_key,),
-            ).fetchone()
-            pending = conn.execute(
-                """
-                SELECT * FROM shop_subscriptions
-                WHERE shop_domain = ? AND status = 'pending'
-                ORDER BY updated_at DESC LIMIT 1
-                """,
-                (shop_key,),
-            ).fetchone()
-            events = conn.execute(
-                """
-                SELECT * FROM billing_events
-                WHERE shop_domain = ?
-                ORDER BY created_at DESC LIMIT 10
-                """,
-                (shop_key,),
-            ).fetchall()
-
-        plan_id = sub["plan_id"] if sub else "free"
-        plan = get_plan(plan_id)
-        used = self.count_monthly_billable_batches(shop_domain)
-        limit = plan.monthly_batch_limit
-        remaining = None if limit is None else max(0, limit - used)
-        can_create = True if limit is None else used < limit
-
-        return {
-            "shop_domain": shop_domain.lower().strip(),
-            "is_sandbox": not bool(shop_domain.strip()),
-            "plan": plan.to_dict(),
-            "status": sub["status"] if sub else "active",
-            "shopify_subscription_id": sub["shopify_subscription_id"] if sub else "",
-            "test_mode": bool(sub["test_mode"]) if sub else False,
-            "current_period_end": sub["current_period_end"] if sub else "",
-            "pending_upgrade": (
-                {
-                    "plan_id": pending["plan_id"],
-                    "shopify_subscription_id": pending["shopify_subscription_id"],
-                    "confirmation_url": pending["confirmation_url"],
-                }
-                if pending
-                else None
-            ),
-            "monthly_batches_used": used,
-            "monthly_batch_limit": limit,
-            "batches_remaining": remaining,
-            "can_create_batch": can_create,
-            "descriptor": STATEMENT_DESCRIPTOR,
-            "shopify_descriptor": SHOPIFY_INVOICE_DESCRIPTOR,
-            "refund_policy": REFUND_POLICY_SUMMARY,
-            "can_cancel_in_two_clicks": plan.id != "free",
-            "plans": list_plans(),
-            "recent_events": [dict(e) for e in events],
-        }
-
-    def check_batch_quota(self, shop_domain: str = "") -> tuple[bool, dict[str, Any]]:
-        """Check whether `shop_domain` has quota for another non-sample batch.
-
-        Local single-tenant sandbox mode (`shop_domain == ""`) remains unrestricted unless
-        an explicit paid/free subscription test enforces it; live connected Shopify shops
-        always enforce their active plan's monthly limit.
-        """
-        status = self.get_shop_billing_status(shop_domain)
-        if not shop_domain.strip():
-            return True, status
-        return bool(status["can_create_batch"]), status
-
-    def create_or_update_subscription(
-        self,
-        shop_domain: str,
-        plan_id: str,
-        status: str = "active",
-        shopify_subscription_id: str = "",
-        confirmation_url: str = "",
-        test_mode: bool = False,
-        current_period_end: str = "",
-        event_type: str = "subscription_updated",
-    ) -> dict[str, Any]:
-        plan = get_plan(plan_id)
-        shop_key = self._billing_shop_key(shop_domain)
-        now = utc_now()
-        with self._connect() as conn:
-            if status == "active":
-                conn.execute(
-                    """
-                    UPDATE shop_subscriptions
-                    SET status = 'superseded', updated_at = ?
-                    WHERE shop_domain = ? AND status IN ('active', 'pending')
-                    """,
-                    (now, shop_key),
-                )
-            sub_id = _new_id("sub")
-            conn.execute(
-                """
-                INSERT INTO shop_subscriptions (
-                    id, shop_domain, plan_id, status, shopify_subscription_id,
-                    confirmation_url, price_usd, currency, billing_descriptor,
-                    test_mode, current_period_end, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'USD', ?, ?, ?, ?, ?)
-                """,
-                (
-                    sub_id,
-                    shop_key,
-                    plan.id,
-                    status,
-                    shopify_subscription_id,
-                    confirmation_url,
-                    str(plan.price_usd),
-                    STATEMENT_DESCRIPTOR,
-                    1 if test_mode else 0,
-                    current_period_end,
-                    now,
-                    now,
-                ),
-            )
-            conn.execute(
-                """
-                INSERT INTO billing_events (id, shop_domain, event_type, plan_id, detail_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    _new_id("bev"),
-                    shop_key,
-                    event_type,
-                    plan.id,
-                    json.dumps(
-                        {
-                            "status": status,
-                            "price_usd": plan.price_usd,
-                            "shopify_subscription_id": shopify_subscription_id,
-                            "descriptor": STATEMENT_DESCRIPTOR,
-                        }
-                    ),
-                    now,
-                ),
-            )
-        return self.get_shop_billing_status(shop_domain)
-
-    def cancel_subscription(
-        self, shop_domain: str = "", reason: str = "merchant_2click_cancel"
-    ) -> dict[str, Any]:
-        shop_key = self._billing_shop_key(shop_domain)
-        now = utc_now()
-        with self._connect() as conn:
-            active = conn.execute(
-                """
-                SELECT * FROM shop_subscriptions
-                WHERE shop_domain = ? AND status = 'active'
-                ORDER BY updated_at DESC LIMIT 1
-                """,
-                (shop_key,),
-            ).fetchone()
-            prev_plan = active["plan_id"] if active else "free"
-            prev_shopify_sub_id = active["shopify_subscription_id"] if active else ""
-
-            conn.execute(
-                """
-                UPDATE shop_subscriptions
-                SET status = 'cancelled', cancelled_at = ?, updated_at = ?
-                WHERE shop_domain = ? AND status IN ('active', 'pending')
-                """,
-                (now, now, shop_key),
-            )
-            free_plan = get_plan("free")
-            conn.execute(
-                """
-                INSERT INTO shop_subscriptions (
-                    id, shop_domain, plan_id, status, shopify_subscription_id,
-                    confirmation_url, price_usd, currency, billing_descriptor,
-                    test_mode, current_period_end, created_at, updated_at
-                ) VALUES (?, ?, 'free', 'active', '', '', ?, 'USD', ?, 0, '', ?, ?)
-                """,
-                (_new_id("sub"), shop_key, str(free_plan.price_usd), STATEMENT_DESCRIPTOR, now, now),
-            )
-            conn.execute(
-                """
-                INSERT INTO billing_events (id, shop_domain, event_type, plan_id, detail_json, created_at)
-                VALUES (?, ?, 'subscription_cancelled_2click', 'free', ?, ?)
-                """,
-                (
-                    _new_id("bev"),
-                    shop_key,
-                    json.dumps(
-                        {
-                            "previous_plan": prev_plan,
-                            "cancelled_shopify_subscription_id": prev_shopify_sub_id,
-                            "reason": reason,
-                        }
-                    ),
-                    now,
-                ),
-            )
-        return self.get_shop_billing_status(shop_domain)

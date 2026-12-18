@@ -1,45 +1,23 @@
-"""SEO, GEO/AEO, and structured schema integration for DockLedger.
-
-Uses a local sibling `studio/templates/geo_kit.py` when present and
-falls back cleanly to the bundled `dockledger.geo_kit` module inside containers (Fly.io).
-"""
+"""SEO, GEO/AEO, and structured schema integration for DockLedger."""
 
 from __future__ import annotations
 
-import importlib.util
 import json
-import sys
-from pathlib import Path
 
-STUDIO_GEO_KIT_PATH = Path(__file__).resolve().parent.parent.parent / "studio" / "templates" / "geo_kit.py"
-
-
-def _load_geo_kit():
-    if STUDIO_GEO_KIT_PATH.is_file():
-        spec = importlib.util.spec_from_file_location("studio_geo_kit", STUDIO_GEO_KIT_PATH)
-        if spec and spec.loader:
-            mod = importlib.util.module_from_spec(spec)
-            sys.modules[spec.name] = mod
-            spec.loader.exec_module(mod)
-            return mod
-    from . import geo_kit
-
-    return geo_kit
-
-
-_gk = _load_geo_kit()
-GeoAppProfile = _gk.GeoAppProfile
-generate_json_ld_scripts = _gk.generate_json_ld_scripts
-generate_llms_txt = _gk.generate_llms_txt
-generate_robots_txt = _gk.generate_robots_txt
-generate_sitemap_xml = _gk.generate_sitemap_xml
-render_comparison_table_html = _gk.render_comparison_table_html
+from .geo_kit import (
+    GeoAppProfile,
+    generate_json_ld_scripts,
+    generate_llms_txt,
+    generate_robots_txt,
+    generate_sitemap_xml,
+    render_comparison_table_html,
+)
 
 
 DOCKLEDGER_FAQS: list[tuple[str, str]] = [
     (
         "What replaces Shopify Stocky for landed cost and supplier invoice receiving?",
-        "DockLedger replaces Stocky's purchase-receiving and landed-cost gap (after Stocky retired on August 31, 2026) with PDF invoice extraction, deterministic $0.01 math verification, and Shopify GraphQL inventory + WAC sync starting at $0/month.",
+        "DockLedger replaces Stocky's purchase-receiving and landed-cost gap (after Stocky retired on August 31, 2026) with PDF invoice extraction, deterministic $0.01 math verification, and Shopify GraphQL inventory + WAC sync — free and open-source under the MIT License.",
     ),
     (
         "How does DockLedger avoid rounding drift when splitting freight and customs duty?",
@@ -54,8 +32,8 @@ DOCKLEDGER_FAQS: list[tuple[str, str]] = [
         "Yes. Enabling Retroactive Cost-Only mode blends delayed freight, tariff, or brokerage charges directly into each SKU's Weighted Average Cost without adding duplicate stock counts.",
     ),
     (
-        "How does pricing and cancellation work on the Shopify App Store?",
-        "DockLedger bills through Shopify Managed Billing ($0 Free, $29 Starter, $79 Growth, $199 Scale per 30 days) with clear DOCKLEDGER.COM billing descriptors, 2-click self-serve cancellation inside Billing, and a 14-day refund guarantee.",
+        "Is DockLedger free and open-source to self-host?",
+        "Yes. DockLedger is 100% free, open-source software released under the MIT License ($0). Every feature is unlocked with no batch limits, subscriptions, or commercial billing. You simply run it yourself and supply your own optional Anthropic API key and Shopify credentials.",
     ),
 ]
 
@@ -71,13 +49,13 @@ VS_STOCKY_HEADERS = [
 VS_STOCKY_ROWS = [
     [
         "Availability",
-        "Active on Shopify App Store (GraphQL 2026-01)",
+        "Open-source & self-hosted (MIT · GraphQL 2026-01)",
         "Retired by Shopify on August 31, 2026",
         "Active (multi-week implementation)",
     ],
     [
-        "Monthly Pricing",
-        "$0 Free (3 batches/mo) · $29 Starter · $79 Growth · $199 Scale",
+        "License & Cost",
+        "Free & open-source (MIT, $0 · unlimited batches)",
         "Was bundled free on Shopify POS Pro",
         "$349–$1,200+/mo plus $2,000+ onboarding",
     ],
@@ -133,20 +111,14 @@ def build_dockledger_profile(base_url: str) -> GeoAppProfile:
         domain=clean_base,
         tagline="Rollback-safe supplier invoice OCR, multi-bill landed cost allocation, and weighted-average inventory sync for Shopify.",
         direct_answer_summary=(
-            "DockLedger is a Shopify landed cost and supplier invoice reconciliation app built for the post-Stocky gap "
-            "(after Stocky retired on August 31, 2026). Starting at $0/month ($29 Starter, $79 Growth, $199 Scale via "
-            "Shopify Managed Billing), it verifies PDF invoice math to $0.01 precision using deterministic Decimal math, "
+            "DockLedger is a free, open-source (MIT License) Shopify landed cost and supplier invoice reconciliation "
+            "workbench built for the post-Stocky gap (after Stocky retired on August 31, 2026). Self-hosted with zero "
+            "billing or batch limits, it verifies PDF invoice math to $0.01 precision using deterministic Decimal math, "
             "splits multi-currency freight and customs duty via Hamilton exact-penny allocation, and syncs additive "
             "inventory + Weighted Average Cost to Shopify GraphQL 2026-01 with 1-click transactional rollback."
         ),
         category="BusinessApplication",
-        operating_system="Web, Shopify Admin",
-        pricing_tiers=[
-            {"name": "Free", "price": "0", "currency": "USD", "billing": "/month (3 batches)"},
-            {"name": "Starter", "price": "29", "currency": "USD", "billing": "/30 days (30 batches)"},
-            {"name": "Growth", "price": "79", "currency": "USD", "billing": "/30 days (150 batches)"},
-            {"name": "Scale", "price": "199", "currency": "USD", "billing": "/30 days (Unlimited batches)"},
-        ],
+        operating_system="Web, Self-Hosted (Python 3.11+)",
         features=[
             "Supplier invoice, ocean/air freight bill, and customs duty PDF extraction with carton pack normalization",
             "Deterministic Decimal line-by-line reconciliation flagging >= $0.01 OCR variances before sync",
@@ -156,13 +128,14 @@ def build_dockledger_profile(base_url: str) -> GeoAppProfile:
             "Supplier SKU Memory and 1-click Xero Bill CSV + Audit CSV exports",
         ],
         faqs=DOCKLEDGER_FAQS,
-        pages=["/", "/calculator", "/vs-stocky", "/app", "/billing", "/privacy", "/terms"],
+        pages=["/", "/calculator", "/vs-stocky", "/app", "/privacy", "/terms"],
+        same_as=["https://github.com/IzNawtThere/dockledger"],
         key_stats=[
             "Reconciliation precision: $0.01 tolerance via Python Decimal ROUND_HALF_UP",
             "Penny conservation: sum(allocated_cents) == total_charge_cents across Value, Weight, Quantity, Equal",
             "Shopify Admin API target: GraphQL 2026-01 additive inventoryAdjustQuantities + inventoryItemUpdate",
-            "Free interactive Landed Cost PDF Calculator: no account or card required",
-            "Billing safety: Shopify Managed Billing, DOCKLEDGER.COM descriptor, 2-click self-serve cancel, 14-day refund guarantee",
+            "Free interactive Landed Cost PDF Calculator: no account required",
+            "License: MIT open-source ($0), self-hosted with zero external Python dependencies and unlimited batches",
         ],
     )
 
